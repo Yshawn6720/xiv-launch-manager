@@ -51,6 +51,8 @@ pub struct AppState {
     pub act_plugin_latest: LatestCache,
     /// 本程式開的遊戲結束時判定角色「最後由哪個帳號使用」。
     pub character_usage: characters::usage::UsageWatch,
+    /// 本次程式執行中最近一次照用的舊外部包（protocols §1.6「啟動」不一致）；「照用有問題，之後改用原版」記下的就是這組。
+    pub tried_stale_pack: Mutex<Option<global::shadow::StaleTrial>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -202,6 +204,17 @@ pub async fn set_external_pack(
         global::shadow::apply_settings(&mut c.external_pack, dir, enabled, accept_risk)
     })
     .await
+}
+
+/// 登入畫面「照用有問題，之後改用原版」（protocols §1.6「啟動」不一致，手動記下）：記下本次程式執行中最近一次照用的
+/// 舊外部包配那版國際服遊戲，之後同一組改用原版。沒照用過時回錯誤。
+#[tauri::command]
+pub async fn mark_external_pack_failed(state: State<'_, AppState>) -> AppResult<()> {
+    let mut tried = state.tried_stale_pack.lock().await;
+    let trial = tried.as_ref().ok_or(AppError::ExternalPackNotTried)?;
+    global::shadow::mark_failed(trial, &state.paths.external_pack_failure_file())?;
+    *tried = None;
+    Ok(())
 }
 
 // 同步 command 在 main thread 執行、期間視窗不回應；讀 registry／磁碟的查詢（這兩個與 list_installed_dalamud、get_patch_state）宣告為 async。
@@ -937,7 +950,7 @@ pub async fn launch_account(
 ) -> AppResult<LaunchOutcome> {
     let _guard = state.launch_lock.lock().await;
     let cancel = state.download_cancel.token();
-    let launch::Launched { outcome, early_exit } = launch::launch_account(
+    let launch::Launched { outcome, early_exit, stale_pack } = launch::launch_account(
         &app,
         &state.paths,
         &state.pending_updates,
@@ -949,6 +962,9 @@ pub async fn launch_account(
         &cancel,
     )
     .await?;
+    if stale_pack.is_some() {
+        *state.tried_stale_pack.lock().await = stale_pack;
+    }
     main_window.after_game_started(&app);
     // 收起之後才接手觀察結果：提早結束時的叫回一定在收起之後，不會被收起蓋掉。
     let (app, paths, window) = (app.clone(), state.paths.clone(), main_window.inner().clone());
@@ -1633,6 +1649,7 @@ mod tests {
             download_cancel: DownloadCancel::default(),
             pending_updates: PendingUpdates::default(),
             act_plugin_latest: LatestCache::default(),
+            tried_stale_pack: Mutex::new(None),
         }
     }
 

@@ -75,6 +75,7 @@ pub fn run() {
                 prepared_dalamud: dalamud::PreparedCache::default(),
                 act_plugin_latest: act_plugin::LatestCache::default(),
                 character_usage,
+                tried_stale_pack: Mutex::new(None),
             });
             app.manage(tw::RecaptchaState::default());
             Ok(())
@@ -86,6 +87,7 @@ pub fn run() {
             commands::set_after_launch,
             commands::set_extension_update_reminders,
             commands::set_external_pack,
+            commands::mark_external_pack_failed,
             commands::detect_game_path,
             commands::detect_dalamud_data,
             commands::get_server_status,

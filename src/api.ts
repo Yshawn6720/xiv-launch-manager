@@ -249,6 +249,8 @@ export interface LaunchOutcome {
   actTargetWarning: string | null;
   /** 國際服外部包已開啟，但這次以原版遊戲啟動的原因（完整句子；讀不到、沒同意 UAC、上次照用舊包沒能啟動等），或照用了版本不符的舊外部包的提示；有套用最新的包或沒開啟為 null。 */
   packWarning: string | null;
+  /** 這次照用了版本不符的舊外部包；登入畫面據此顯示「照用有問題，之後改用原版」。 */
+  packStale: boolean;
   /** 繁中服這次登入時的剩餘遊戲時間文字（例「剩餘約 30 天」，取不到是「無法取得」）；國際服為 null。 */
   playTime: string | null;
 }
@@ -503,6 +505,8 @@ export const api = {
    */
   setExternalPack: (dir: string | null, enabled: boolean, acceptRisk: boolean) =>
     invoke<void>("set_external_pack", { dir, enabled, acceptRisk }),
+  /** 記下本次程式執行中最近一次照用的舊外部包配那版遊戲有問題，之後國際服登入改用原版；沒照用過時回錯誤。 */
+  markExternalPackFailed: () => invoke<void>("mark_external_pack_failed"),
   detectGamePath: (region: Region) => invoke<string | null>("detect_game_path", { region }),
   /**
    * 開系統的選擇資料夾對話框（主視窗為擁有者，title 是對話框標題，start 存在時從那裡開始）；回傳選到的路徑，取消為 null。

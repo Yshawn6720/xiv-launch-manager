@@ -189,6 +189,9 @@ pub enum AppError {
     /// 照用版本不符的舊外部包後遊戲沒能啟動（protocols §1.6「啟動」不一致）；`next` 說明下次登入怎麼做。
     #[error("外部包太舊、遊戲沒能啟動，請更新外部包（{cause}）；{next}")]
     ExternalPackStale { cause: String, next: String },
+    /// 手動記下外部包有問題時，本次程式執行中沒有照用過舊的外部包（protocols §1.6「啟動」不一致，手動記下）。
+    #[error("這次開啟程式後沒有照用過舊的外部包，沒有可記下的")]
+    ExternalPackNotTried,
 
     #[error("檔案操作失敗（{context}）：{message}")]
     Io { context: String, message: String },

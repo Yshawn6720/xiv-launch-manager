@@ -74,6 +74,8 @@ pub struct LaunchOutcome {
     /// 國際服外部包開啟，但這次以原版遊戲啟動的原因（讀不到、影子建不起來、上次照用舊包沒能啟動），或照用了版本不符的
     /// 舊外部包的提示（protocols §1.6）。
     pub pack_warning: Option<String>,
+    /// 這次照用了版本不符的舊外部包；前端據此提供「照用有問題，之後改用原版」（protocols §1.6「啟動」不一致，手動記下）。
+    pub pack_stale: bool,
     /// 繁中服這次登入回應的剩餘遊戲時間文字（protocols §2.1「剩餘遊戲時間」；取不到是「無法取得」）；國際服為 `None`（§1.4.3）。
     pub play_time: Option<String>,
 }
@@ -258,10 +260,12 @@ fn act_follow(account: &Account, act: &ActSettings) -> ActFollow {
     }
 }
 
-/// [`launch_account`] 的結果：回給前端的 `outcome`，以及仍在背景觀察提早結束的 `early_exit`。
+/// [`launch_account`] 的結果：回給前端的 `outcome`、仍在背景觀察提早結束的 `early_exit`，以及這次照用的舊外部包
+/// （玩家之後可手動記下它有問題，protocols §1.6「啟動」不一致）。
 pub struct Launched {
     pub outcome: LaunchOutcome,
     pub early_exit: EarlyExitWatch,
+    pub stale_pack: Option<global::shadow::StaleTrial>,
 }
 
 /// 遊戲出現視窗後在背景觀察是否提早結束（`dalamud::watch_early_exit`，可能超過客戶端實例上限）。`launch_account`
@@ -497,7 +501,9 @@ pub async fn launch_account(
     // 照用舊外部包而遊戲沒能啟動時記下這一組（protocols §1.6「啟動」不一致），錯誤改成請更新外部包。
     let (process, dalamud_version, profile_usage_warning) = started
         .map_err(|e| global::shadow::stale_failure(&paths.external_pack_failure_file(), stale_pack.as_ref(), e))?;
-    let early_exit = EarlyExitWatch::start(account_id, profile.as_ref().map(|p| p.id.clone()), process, stale_pack);
+    let pack_stale = stale_pack.is_some();
+    let early_exit =
+        EarlyExitWatch::start(account_id, profile.as_ref().map(|p| p.id.clone()), process, stale_pack.clone());
     // 帳號執行紀錄只供畫面顯示；遊戲已經開起來，寫失敗不能回報成啟動失敗（使用者會重試、開出第二個遊戲）。
     let _ = dalamud::mark_account_running(paths, account_id, &process);
     // 角色使用標記只供畫面輔助辨認，等待與判定的錯誤只記 log。
@@ -531,9 +537,11 @@ pub async fn launch_account(
             act_warning,
             act_target_warning,
             pack_warning,
+            pack_stale,
             play_time,
         },
         early_exit,
+        stale_pack,
     })
 }
 

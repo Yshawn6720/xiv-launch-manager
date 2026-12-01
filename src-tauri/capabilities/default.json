@@ -11,6 +11,7 @@
     "allow-set-after-launch",
     "allow-set-extension-update-reminders",
     "allow-set-external-pack",
+    "allow-mark-external-pack-failed",
     "allow-detect-game-path",
     "allow-detect-dalamud-data",
     "allow-get-server-status",

@@ -74,6 +74,25 @@ export function remember(accountId: string, text: string, ok: boolean): void {
   lastResults.set(accountId, { text, ok, at: new Date() });
 }
 
+/** 本次程式執行中照用過版本不符的舊外部包（國際服）；登入畫面據此提供「照用有問題，之後改用原版」，按過即清掉。 */
+let stalePackTried = false;
+
+/** 「照用有問題，之後改用原版」：記下最近一次照用的舊外部包，之後國際服登入改用原版（protocols §1.6「啟動」不一致，手動記下）。 */
+function stalePackMark(): HTMLElement[] {
+  const mark = h("button", { type: "button", id: "pack-mark-failed", class: "secondary" }, "照用有問題，之後改用原版");
+  mark.addEventListener("click", () => {
+    void run("記下外部包有問題", async () => {
+      await api.markExternalPackFailed();
+      stalePackTried = false;
+      return "已記下：之後登入國際服改用原版遊戲；換了外部包或遊戲更新後恢復照用";
+    });
+  });
+  return [
+    h("p", { class: "field-hint" }, "這次照用了版本不符的舊外部包。遊戲缺字、亂碼或當掉時，按下方按鈕記下，之後改以原版遊戲啟動，直到換了外部包或遊戲再更新。"),
+    h("div", { class: "login-buttons" }, mark),
+  ];
+}
+
 /**
  * 繁中服帳號最近一次「成功」登入回應的剩餘遊戲時間文字（protocols §2.1）與取得時間；只存在記憶體，重開程式即清空。
  * 選中該帳號時顯示在頁首；之後登入失敗不清掉，附取得時間，與側欄「上次」那行的時間分得開。
@@ -1094,6 +1113,7 @@ function renderSignIn(a: AccountView, d: LoginDraft, bound: Profile | undefined,
     patchBox,
     h("div", { class: "login-buttons" }, submit, cancel),
     ...(formError ? [formError] : []),
+    ...(a.region === "global" && stalePackTried ? stalePackMark() : []),
     view.box,
     ...(waiting ? [h("p", { class: "field-hint", role: "status" }, "已停止等待；背景登入仍可能啟動遊戲。請等它結束後再登入。")] : []),
   );
@@ -1281,6 +1301,7 @@ function startSignIn(
       if (region === "global") clearReloginPending();
       const exited = takeEarlyExit(r.pid);
       if (exited !== undefined) return failed(exited);
+      if (r.packStale) stalePackTried = true;
       remember(id, `已啟動${loaded}`, true);
       const started = `已啟動 ${label}（pid ${r.pid}）${loaded}`;
       const notes = [r.actWarning, r.actTargetWarning, r.packWarning, r.profileUsageWarning].filter((w): w is string => w !== null);

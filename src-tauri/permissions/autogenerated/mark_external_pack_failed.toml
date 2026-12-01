@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-mark-external-pack-failed"
+description = "Enables the mark_external_pack_failed command without any pre-configured scope."
+commands.allow = ["mark_external_pack_failed"]
+
+[[permission]]
+identifier = "deny-mark-external-pack-failed"
+description = "Denies the mark_external_pack_failed command without any pre-configured scope."
+commands.deny = ["mark_external_pack_failed"]

@@ -7,6 +7,7 @@ const COMMANDS: &[&str] = &[
     "set_after_launch",
     "set_extension_update_reminders",
     "set_external_pack",
+    "mark_external_pack_failed",
     "detect_game_path",
     "detect_dalamud_data",
     "get_server_status",

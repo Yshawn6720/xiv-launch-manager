@@ -717,7 +717,9 @@ pub fn launch_exe(
         Ok(true) => None,
         Ok(false) => match stale_trial(&pack, install) {
             Ok(trial) if recorded_failure(failure_file).as_ref() == Some(&trial) => {
-                return fallback("外部包太舊（上次照用時遊戲沒能啟動），請用新版官方檔重新產生外部包".into());
+                return fallback(
+                    "外部包太舊（上次照用時遊戲沒能啟動，或已記下照用有問題），請用新版官方檔重新產生外部包".into(),
+                );
             }
             Ok(trial) => Some(trial),
             Err(e) => return fallback(format!("外部包沒有套用（{e}）")),
@@ -777,6 +779,13 @@ pub fn stale_failure(failure_file: &Path, stale: Option<&StaleTrial>, error: App
         Err(e) => format!("這次沒能記下（{e}），下次登入仍會照用舊的外部包"),
     };
     AppError::ExternalPackStale { cause, next }
+}
+
+/// 玩家手動記下照用的舊外部包有問題（protocols §1.6「啟動」不一致，手動記下）：自動偵測只抓得到啟動後很快結束的
+/// 情況，開得起來但異常、或過了觀察期才當掉時由玩家判斷。把那次照用的 `trial`（[`LaunchExe::stale`]）寫進和
+/// [`stale_failure`] 同一份紀錄，之後 [`launch_exe`] 遇到同一組就改用原執行檔；照用後換了包或遊戲更新也不會錯記成新的一組。
+pub fn mark_failed(trial: &StaleTrial, failure_file: &Path) -> AppResult<()> {
+    store::write_json_atomic(failure_file, trial)
 }
 
 /// [`added_after_build`] 找到項目時的提示：列前 3 個路徑，其餘只給數量。
@@ -1174,6 +1183,36 @@ mod tests {
         assert_eq!(refused().exe, original);
         replace(&f.install().join(r"game\ffxivgame.ver"), b"2026.10.17.0000.0000");
         assert_eq!(launch().exe, shadow, "遊戲版本改變");
+    }
+
+    /// protocols §1.6「啟動」不一致，手動記下：記的是那次照用的那一組；之後同一組改用原執行檔，照用後換了包則不受影響。
+    #[test]
+    fn manually_marked_stale_pack_falls_back_to_original() {
+        let _processes = GAME_PROCESSES.blocking_read();
+        let f = Fixture::new();
+        let original = crate::game::game_exe(&f.install());
+        let shadow = game_exe(&f.root());
+        let failure_file = f.failure_file();
+        let launch = || {
+            launch_exe(&f.settings(), &f.install(), &failure_file, |root, pack| {
+                build(root, &f.install(), &plan(&f.install(), pack)?, |dir| fs::create_dir(dir))
+            })
+        };
+
+        write(&sqpack_dir(&f.install()).join("000000.win32.dat0"), &dat0(9, b"patched"));
+        let tried = launch().stale.expect("照用的舊包");
+        mark_failed(&tried, &failure_file).expect("記下");
+        let next = launch_exe(&f.settings(), &f.install(), &failure_file, |_, _| panic!("記下的那組不重建"));
+        assert_eq!(next.exe, original);
+        assert!(next.warning.as_deref().is_some_and(|w| w.contains("請用新版官方檔重新產生外部包")), "{next:?}");
+        assert_eq!(next.stale, None);
+
+        // 照用之後才換了包，按下記的仍是照用的那組：新包照常照用。
+        replace(&f.pack().join("000000.win32.index"), b"regenerated mod index");
+        mark_failed(&tried, &failure_file).expect("記下");
+        let renewed = launch();
+        assert_eq!(renewed.exe, shadow);
+        assert!(renewed.stale.is_some_and(|t| t != tried));
     }
 
     #[test]
