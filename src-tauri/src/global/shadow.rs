@@ -14,6 +14,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
@@ -30,7 +31,7 @@ use crate::patch::helper::{self, HelperExit};
 use crate::patch::job::is_plain_absolute;
 use crate::patch::running;
 use crate::region::Region;
-use crate::store::ExternalPack;
+use crate::store::{self, ExternalPack};
 
 const GAME_EXE: &str = "ffxiv_dx11.exe";
 /// 影子資料夾名稱，位在安裝根目錄的上一層（protocols §1.6「影子資料夾」）。
@@ -257,6 +258,51 @@ pub fn is_current(pack: &Pack, install: &Path) -> AppResult<bool> {
     Ok(true)
 }
 
+/// 照用的舊外部包配哪一版遊戲（protocols §1.6「啟動」不一致）：遊戲版本，以及外部包每個檔的檔名、大小、修改時間
+/// （換了包就不同）。照用後遊戲沒能啟動時由 [`stale_failure`] 記下，下次同一組就不再照用。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleTrial {
+    game_version: String,
+    files: Vec<FileStamp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileStamp {
+    name: String,
+    len: u64,
+    /// 修改時間（FILETIME，100 ns 為單位）。
+    modified: u64,
+}
+
+fn stale_trial(pack: &Pack, install: &Path) -> AppResult<StaleTrial> {
+    let files = pack
+        .files
+        .iter()
+        .map(|f| {
+            let meta = fs::metadata(&f.path).map_err(read_dir_error(&f.path))?;
+            Ok(FileStamp { name: f.name.clone(), len: meta.len(), modified: meta.last_write_time() })
+        })
+        .collect::<AppResult<_>>()?;
+    Ok(StaleTrial { game_version: game::game_version(install)?, files })
+}
+
+/// [`stale_failure`] 記下的那一組；沒有紀錄、讀不到或格式不符都當作沒有（只記 log），最壞是這次再照用一次舊包。
+fn recorded_failure(failure_file: &Path) -> Option<StaleTrial> {
+    let bytes = match fs::read(failure_file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            eprintln!("讀取外部包失敗紀錄 {} 失敗：{e}", failure_file.display());
+            return None;
+        }
+    };
+    serde_json::from_slice(&bytes)
+        .inspect_err(|e| eprintln!("外部包失敗紀錄 {} 格式不符：{e}", failure_file.display()))
+        .ok()
+}
+
 /// 影子裡一項應有的樣子。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Kind {
@@ -478,6 +524,14 @@ pub fn is_fresh(root: &Path, install: &Path, pack: &Pack) -> bool {
         && [game, sqpack.as_path(), ffxiv.as_path()].into_iter().all(|dir| no_extra(root, dir, &plan))
 }
 
+/// 影子 `game\sqpack\ffxiv` 裡外部包的每個檔都和 `pack` 的檔是同一個檔：執行中的影子用的就是這個包。
+fn links_pack(root: &Path, pack: &Pack) -> bool {
+    let ffxiv = sqpack_dir(Path::new(""));
+    pack.files
+        .iter()
+        .all(|f| entry_matches(root, &Entry { rel: ffxiv.join(&f.name), kind: Kind::File(f.path.clone()) }))
+}
+
 /// 重建影子（protocols §1.6「重建」）：本程式沒有以系統管理員身分執行、影子上層資料夾以目前的身分就能修改、
 /// 且遊戲沒有在執行時，在程式內 [`build`]；否則以 UAC 啟動 `--build-shadow` helper（以系統管理員身分執行時
 /// 不會跳 UAC，由 helper 以未提權的身分判定上層）。helper 只認 HKLM 的安裝，設定的安裝不同時不啟動它。
@@ -617,29 +671,38 @@ pub fn apply_settings(pack: &mut ExternalPack, dir: Option<PathBuf>, enabled: bo
     Ok(())
 }
 
-/// 這次國際服要從哪個執行檔啟動，以及要給使用者的提示（外部包沒套用的原因）。
+/// 照用舊外部包時給使用者的提示。
+const STALE_WARNING: &str =
+    "外部包與目前的遊戲版本不符，已照用舊的外部包；遊戲缺字、亂碼或開不起來時，請用新版官方檔重新產生外部包";
+
+/// 這次國際服要從哪個執行檔啟動、要給使用者的提示（外部包沒套用的原因，或照用了舊的外部包），以及照用的舊外部包
+/// （遊戲沒能啟動時交給 [`stale_failure`] 記下）。
 #[derive(Debug, PartialEq, Eq)]
 pub struct LaunchExe {
     pub exe: PathBuf,
     pub warning: Option<String>,
+    pub stale: Option<StaleTrial>,
 }
 
-/// 依設定決定啟動的執行檔（protocols §1.6「啟動」）：關閉或未確認風險時用原執行檔；外部包讀不到、過期或
-/// 影子建不起來時也用原執行檔並附原因；否則從影子啟動。影子的遊戲正在執行就沿用（無法確認時用原執行檔），
-/// [`is_fresh`] 成立也沿用；其餘在影子裡沒有建好之後才放進去的項目時呼叫 `rebuild(影子根目錄, 外部包)`
-/// （正式流程是 [`rebuild`]），有就不重建、用原執行檔並列出它們。
+/// 依設定決定啟動的執行檔（protocols §1.6「啟動」）：關閉或未確認風險時用原執行檔；外部包讀不到或影子建不起來時
+/// 也用原執行檔並附原因。外部包過期時照用並附提示，但這組外部包配這版遊戲記在 `failure_file`（上次照用沒能啟動）
+/// 時用原執行檔。影子的遊戲正在執行就沿用（無法確認時用原執行檔），[`is_fresh`] 成立也沿用；其餘在影子裡沒有
+/// 建好之後才放進去的項目時呼叫 `rebuild(影子根目錄, 外部包)`（正式流程是 [`rebuild`]），有就不重建、用原執行檔
+/// 並列出它們。
 pub fn launch_exe(
     settings: &ExternalPack,
     install: &Path,
+    failure_file: &Path,
     rebuild: impl FnOnce(&Path, &Pack) -> AppResult<()>,
 ) -> LaunchExe {
     let original = crate::game::game_exe(install);
     let (true, true, Some(dir)) = (settings.enabled, settings.risk_accepted, settings.dir.as_deref()) else {
-        return LaunchExe { exe: original, warning: None };
+        return LaunchExe { exe: original, warning: None, stale: None };
     };
     let fallback = |reason: String| LaunchExe {
         exe: original.clone(),
         warning: Some(format!("{reason}，這次以原版遊戲啟動")),
+        stale: None,
     };
     let Some(root) = root_for(install) else {
         return fallback(
@@ -650,11 +713,22 @@ pub fn launch_exe(
         Ok(pack) => pack,
         Err(e) => return fallback(format!("外部包沒有套用（{e}）")),
     };
-    match is_current(&pack, install) {
-        Ok(true) => {}
-        Ok(false) => return fallback("外部包已過期（與目前的遊戲版本不符，請用新版官方檔重新產生）".into()),
+    let stale = match is_current(&pack, install) {
+        Ok(true) => None,
+        Ok(false) => match stale_trial(&pack, install) {
+            Ok(trial) if recorded_failure(failure_file).as_ref() == Some(&trial) => {
+                return fallback("外部包太舊（上次照用時遊戲沒能啟動），請用新版官方檔重新產生外部包".into());
+            }
+            Ok(trial) => Some(trial),
+            Err(e) => return fallback(format!("外部包沒有套用（{e}）")),
+        },
         Err(e) => return fallback(format!("外部包沒有套用（{e}）")),
-    }
+    };
+    let from_shadow = |exe: PathBuf| LaunchExe {
+        exe,
+        warning: stale.is_some().then(|| STALE_WARNING.to_string()),
+        stale: stale.clone(),
+    };
     let exe = game_exe(&root);
     let in_use = match exe.is_file().then(|| running::exe_running(&exe)) {
         None | Some(Ok(false)) => false,
@@ -663,7 +737,9 @@ pub fn launch_exe(
     };
     if in_use {
         return match belongs_to(&root, install) {
-            Ok(true) => LaunchExe { exe, warning: None },
+            // 執行中的影子不重建，連的不一定是這次設定的外部包（例如執行期間換了包）：說不出照用的是哪個包，不提示也不記。
+            Ok(true) if stale.is_some() && !links_pack(&root, &pack) => LaunchExe { exe, warning: None, stale: None },
+            Ok(true) => from_shadow(exe),
             Ok(false) => fallback("外部包沒有套用（影子資料夾正被另一個安裝的遊戲使用）".into()),
             Err(e) => fallback(format!("外部包沒有套用（{e}）")),
         };
@@ -681,7 +757,26 @@ pub fn launch_exe(
             return fallback(format!("外部包沒有套用（{e}）"));
         }
     }
-    LaunchExe { exe, warning: None }
+    from_shadow(exe)
+}
+
+/// 照用舊外部包後遊戲沒能啟動（沒出現視窗，或很快就結束；protocols §1.6「啟動」不一致）：把這組外部包配這版遊戲記到
+/// `failure_file`（下次 [`launch_exe`] 改用原執行檔），錯誤改成請更新外部包。沒有照用舊包（`stale` 為 `None`）或是
+/// 其他錯誤時原樣回傳。
+pub fn stale_failure(failure_file: &Path, stale: Option<&StaleTrial>, error: AppError) -> AppError {
+    let Some(trial) = stale else {
+        return error;
+    };
+    let cause = match error {
+        AppError::GameExitedEarly => "遊戲啟動後立即結束".to_string(),
+        AppError::GameWindowMissing { seconds } => format!("{seconds} 秒內沒有出現遊戲視窗，已結束這個遊戲程序"),
+        other => return other,
+    };
+    let next = match store::write_json_atomic(failure_file, trial) {
+        Ok(()) => "再按一次「登入」會改用原版遊戲".to_string(),
+        Err(e) => format!("這次沒能記下（{e}），下次登入仍會照用舊的外部包"),
+    };
+    AppError::ExternalPackStale { cause, next }
 }
 
 /// [`added_after_build`] 找到項目時的提示：列前 3 個路徑，其餘只給數量。
@@ -779,6 +874,11 @@ mod tests {
 
         fn settings(&self) -> ExternalPack {
             ExternalPack { dir: Some(self.pack()), enabled: true, risk_accepted: true }
+        }
+
+        /// 失敗紀錄（正式是 `state\external_pack_failure.json`），在影子與外部包之外。
+        fn failure_file(&self) -> PathBuf {
+            self.dir.path().join(r"state\external_pack_failure.json")
         }
     }
 
@@ -985,7 +1085,7 @@ mod tests {
         let shadow = game_exe(&f.root());
         let rebuilds = Cell::new(0);
         let launch = |settings: &ExternalPack| {
-            launch_exe(settings, &f.install(), |root, pack| {
+            launch_exe(settings, &f.install(), &f.failure_file(), |root, pack| {
                 rebuilds.set(rebuilds.get() + 1);
                 build(root, &f.install(), &plan(&f.install(), pack)?, |dir| fs::create_dir(dir))
             })
@@ -998,28 +1098,23 @@ mod tests {
             ExternalPack { dir: None, ..f.settings() },
         ];
         for settings in off {
-            assert_eq!(launch(&settings), LaunchExe { exe: original.clone(), warning: None });
+            assert_eq!(launch(&settings), LaunchExe { exe: original.clone(), warning: None, stale: None });
             assert!(!f.root().exists());
         }
         assert_eq!(rebuilds.get(), 0);
 
         // 指紋一致：第一次重建並從影子啟動；影子沒變就直接沿用，不再重建。
-        assert_eq!(launch(&f.settings()), LaunchExe { exe: shadow.clone(), warning: None });
+        assert_eq!(launch(&f.settings()), LaunchExe { exe: shadow.clone(), warning: None, stale: None });
         assert_eq!(rebuilds.get(), 1);
-        assert_eq!(launch(&f.settings()), LaunchExe { exe: shadow.clone(), warning: None });
+        assert_eq!(launch(&f.settings()), LaunchExe { exe: shadow.clone(), warning: None, stale: None });
         assert_eq!(rebuilds.get(), 1, "fresh 時不重建");
 
         // 重建失敗（例如拒絕 UAC）：原執行檔＋原因。
         replace(&f.install().join(r"game\ffxivgame.ver"), b"2026.10.17.0000.0000");
-        let failed = launch_exe(&f.settings(), &f.install(), |_, _| Err(shadow_error("沒有同意系統管理員權限")));
+        let failed =
+            launch_exe(&f.settings(), &f.install(), &f.failure_file(), |_, _| Err(shadow_error("沒有同意系統管理員權限")));
         assert_eq!(failed.exe, original);
         assert!(failed.warning.as_deref().is_some_and(|w| w.contains("沒有同意系統管理員權限")), "{failed:?}");
-
-        // 指紋不一致：原執行檔＋過期提示，不重建。
-        write(&sqpack_dir(&f.install()).join("000000.win32.dat0"), &dat0(9, b"patched"));
-        let expired = launch(&f.settings());
-        assert_eq!(expired.exe, original);
-        assert!(expired.warning.as_deref().is_some_and(|w| w.contains("外部包已過期")), "{expired:?}");
 
         // 外部包資料夾被移走：原執行檔＋原因。
         fs::rename(f.pack(), f.dir.path().join("moved")).expect("move pack");
@@ -1027,6 +1122,58 @@ mod tests {
         assert_eq!(missing.exe, original);
         assert!(missing.warning.is_some());
         assert_eq!(rebuilds.get(), 1);
+    }
+
+    /// protocols §1.6「啟動」不一致：外部包過期時照用並提示；照用後遊戲沒能啟動（沒出現視窗或很快結束）時記下這組，
+    /// 下次改用原執行檔、不重建，直到換了外部包或遊戲版本改變。沒有照用舊包或其他錯誤時不記。
+    #[test]
+    fn stale_pack_is_used_until_it_fails_to_start() {
+        let _processes = GAME_PROCESSES.blocking_read();
+        let f = Fixture::new();
+        let original = crate::game::game_exe(&f.install());
+        let shadow = game_exe(&f.root());
+        let failure_file = f.failure_file();
+        let launch = || {
+            launch_exe(&f.settings(), &f.install(), &failure_file, |root, pack| {
+                build(root, &f.install(), &plan(&f.install(), pack)?, |dir| fs::create_dir(dir))
+            })
+        };
+        let refused = || launch_exe(&f.settings(), &f.install(), &failure_file, |_, _| panic!("記下的那組不重建"));
+
+        // 遊戲更新改了官方 dat0 的指紋：照用舊包，從影子啟動並提示。
+        write(&sqpack_dir(&f.install()).join("000000.win32.dat0"), &dat0(9, b"patched"));
+        let stale = launch();
+        assert_eq!(stale.exe, shadow);
+        assert!(stale.warning.as_deref().is_some_and(|w| w.contains("已照用舊的外部包")), "{stale:?}");
+        let trial = stale.stale.expect("照用的舊包");
+
+        // 沒有照用舊包，或不是「沒能啟動」的錯誤：原樣回傳、不記，下次照常照用。
+        let plain = stale_failure(&failure_file, None, AppError::GameExitedEarly);
+        assert!(matches!(plain, AppError::GameExitedEarly), "{plain}");
+        let injector = stale_failure(&failure_file, Some(&trial), AppError::InjectorFailed { exit_code: Some(1) });
+        assert!(matches!(injector, AppError::InjectorFailed { .. }), "{injector}");
+        assert!(!failure_file.exists());
+        assert_eq!(launch().exe, shadow);
+
+        // 照用後遊戲沒能啟動：記下，錯誤改成請更新外部包；下次改用原執行檔、不重建。
+        for error in [AppError::GameExitedEarly, AppError::GameWindowMissing { seconds: 60 }] {
+            fs::remove_file(&failure_file).ok();
+            let reported = stale_failure(&failure_file, Some(&trial), error).to_string();
+            assert!(reported.contains("請更新外部包") && reported.contains("改用原版遊戲"), "{reported}");
+            let next = refused();
+            assert_eq!(next.exe, original);
+            assert!(next.warning.as_deref().is_some_and(|w| w.contains("上次照用時遊戲沒能啟動")), "{next:?}");
+            assert_eq!(next.stale, None);
+        }
+
+        // 換了外部包（檔案大小、修改時間不同）：不是記下的那組，照常照用。
+        replace(&f.pack().join("000000.win32.index"), b"regenerated mod index");
+        let trial = launch().stale.expect("換了包仍是舊版");
+        // 新包照用也沒能啟動，之後遊戲版本改變：同樣不是記下的那組。
+        stale_failure(&failure_file, Some(&trial), AppError::GameExitedEarly);
+        assert_eq!(refused().exe, original);
+        replace(&f.install().join(r"game\ffxivgame.ver"), b"2026.10.17.0000.0000");
+        assert_eq!(launch().exe, shadow, "遊戲版本改變");
     }
 
     #[test]
@@ -1056,7 +1203,7 @@ mod tests {
         assert!(err.to_string().contains(&root.display().to_string()), "{err}");
         assert_eq!(fs::read(player_file).expect("保留玩家檔案"), b"player data");
 
-        let launch = launch_exe(&f.settings(), &install, |_, _| panic!("來歷不明時不呼叫重建"));
+        let launch = launch_exe(&f.settings(), &install, &f.failure_file(), |_, _| panic!("來歷不明時不呼叫重建"));
         assert_eq!(launch.exe, crate::game::game_exe(&install));
         assert!(launch.warning.expect("原版啟動提示").contains(&root.display().to_string()));
     }
@@ -1084,7 +1231,8 @@ mod tests {
         write(&at_root, b"user data");
         junction::create(f.dir.path(), f.root().join(r"game\linked")).expect("junction");
 
-        let blocked = launch_exe(&f.settings(), &f.install(), |_, _| panic!("有建好之後才放進去的檔案時不重建"));
+        let blocked =
+            launch_exe(&f.settings(), &f.install(), &f.failure_file(), |_, _| panic!("有建好之後才放進去的檔案時不重建"));
         assert_eq!(blocked.exe, crate::game::game_exe(&f.install()));
         let warning = blocked.warning.expect("warning");
         assert!(warning.contains("screenshot.png") && warning.contains("notes.txt"), "{warning}");
@@ -1094,11 +1242,11 @@ mod tests {
         fs::remove_file(&added).expect("move away");
         fs::remove_file(&at_root).expect("move away");
         let rebuilds = Cell::new(0);
-        let launch = launch_exe(&f.settings(), &f.install(), |root, pack| {
+        let launch = launch_exe(&f.settings(), &f.install(), &f.failure_file(), |root, pack| {
             rebuilds.set(rebuilds.get() + 1);
             build(root, &f.install(), &plan(&f.install(), pack)?, |dir| fs::create_dir(dir))
         });
-        assert_eq!(launch, LaunchExe { exe: game_exe(&f.root()), warning: None });
+        assert_eq!(launch, LaunchExe { exe: game_exe(&f.root()), warning: None, stale: None });
         assert_eq!(rebuilds.get(), 1, "只剩連結，照常重建");
         assert!(f.fresh());
     }
@@ -1114,8 +1262,20 @@ mod tests {
         fs::remove_file(&shadow).expect("remove linked exe");
         let _game = FakeProcess::start(&shadow);
         assert!(!f.fresh(), "執行檔換成替身，影子不是最新");
-        let launch = launch_exe(&f.settings(), &f.install(), |_, _| panic!("執行中不重建"));
-        assert_eq!(launch, LaunchExe { exe: shadow, warning: None });
+        let launch = launch_exe(&f.settings(), &f.install(), &f.failure_file(), |_, _| panic!("執行中不重建"));
+        assert_eq!(launch, LaunchExe { exe: shadow.clone(), warning: None, stale: None });
+
+        // 外部包過期，執行中的影子連的就是這個包（只有執行檔換成替身）：照用並提示，失敗時記下。
+        write(&sqpack_dir(&f.install()).join("000000.win32.dat0"), &dat0(9, b"patched"));
+        let launch = launch_exe(&f.settings(), &f.install(), &f.failure_file(), |_, _| panic!("執行中不重建"));
+        assert_eq!(launch.exe, shadow);
+        assert!(launch.warning.is_some_and(|w| w.contains("已照用舊的外部包")));
+        assert!(launch.stale.is_some());
+
+        // 執行期間換了外部包：執行中的影子連的是舊檔，說不出照用的是哪個包，沿用影子但不提示也不記。
+        replace(&f.pack().join("000000.win32.index"), b"new mod index");
+        let launch = launch_exe(&f.settings(), &f.install(), &f.failure_file(), |_, _| panic!("執行中不重建"));
+        assert_eq!(launch, LaunchExe { exe: shadow, warning: None, stale: None });
 
         assert!(running::install_in_use(&f.install()).expect("in use"), "影子在安裝的上一層");
         let original = crate::game::game_exe(&f.install());
@@ -1178,7 +1338,7 @@ mod tests {
 
         // 啟動時也檢查：包在影子資料夾裡就不重建，包不會被刪。
         let settings = ExternalPack { dir: Some(in_root.clone()), ..f.settings() };
-        let launch = launch_exe(&settings, &f.install(), |_, _| panic!("不合格的包不重建"));
+        let launch = launch_exe(&settings, &f.install(), &f.failure_file(), |_, _| panic!("不合格的包不重建"));
         assert_eq!(launch.exe, crate::game::game_exe(&f.install()));
         assert!(launch.warning.is_some_and(|w| w.contains("不能放在")));
         assert!(in_root.join("000000.win32.index").is_file());

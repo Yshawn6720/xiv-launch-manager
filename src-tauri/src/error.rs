@@ -186,6 +186,9 @@ pub enum AppError {
     ShadowBuild { reason: String },
     #[error("影子資料夾「{root}」來歷不明，請將它移走或自行清理")]
     ShadowRootUnowned { root: std::path::PathBuf },
+    /// 照用版本不符的舊外部包後遊戲沒能啟動（protocols §1.6「啟動」不一致）；`next` 說明下次登入怎麼做。
+    #[error("外部包太舊、遊戲沒能啟動，請更新外部包（{cause}）；{next}")]
+    ExternalPackStale { cause: String, next: String },
 
     #[error("檔案操作失敗（{context}）：{message}")]
     Io { context: String, message: String },

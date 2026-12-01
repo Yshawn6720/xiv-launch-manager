@@ -71,7 +71,8 @@ pub struct LaunchOutcome {
     pub act_warning: Option<String>,
     /// 遊戲已啟動，但 ACT 連動指令檔（protocols §6.2）沒寫成的原因；寫成為 `None`。
     pub act_target_warning: Option<String>,
-    /// 國際服外部包開啟，但這次以原版遊戲啟動的原因（過期、讀不到、影子建不起來，protocols §1.6）。
+    /// 國際服外部包開啟，但這次以原版遊戲啟動的原因（讀不到、影子建不起來、上次照用舊包沒能啟動），或照用了版本不符的
+    /// 舊外部包的提示（protocols §1.6）。
     pub pack_warning: Option<String>,
     /// 繁中服這次登入回應的剩餘遊戲時間文字（protocols §2.1「剩餘遊戲時間」；取不到是「無法取得」）；國際服為 `None`（§1.4.3）。
     pub play_time: Option<String>,
@@ -269,29 +270,38 @@ pub struct EarlyExitWatch {
     account_id: String,
     profile_id: Option<String>,
     process: GameProcess,
+    /// 這次照用的舊外部包（protocols §1.6「啟動」不一致）：提早結束時記下，錯誤改成請更新外部包。
+    stale_pack: Option<global::shadow::StaleTrial>,
     watch: JoinHandle<AppResult<()>>,
 }
 
 impl EarlyExitWatch {
     /// 從現在（遊戲剛開出）開始觀察。
-    fn start(account_id: &str, profile_id: Option<String>, process: GameProcess) -> Self {
+    fn start(
+        account_id: &str,
+        profile_id: Option<String>,
+        process: GameProcess,
+        stale_pack: Option<global::shadow::StaleTrial>,
+    ) -> Self {
         Self {
             account_id: account_id.to_string(),
             profile_id,
             process,
+            stale_pack,
             watch: tokio::spawn(dalamud::watch_early_exit(process)),
         }
     }
 
     /// 等觀察結束。遊戲提早結束時撤銷這次啟動寫入的佔用與帳號執行紀錄（同步回錯時兩者都不會寫），再以
-    /// `on_exit(帳號 id, pid, 錯誤)` 通知，錯誤與同步回錯時相同。呼叫端在啟動的後續步驟（含收起視窗）都做完後才呼叫，
-    /// 撤銷與通知一定在那之後。ACT 連動指令檔由 `ActTargets` 原本就在等的遊戲結束切回；已開起的 ACT 不關
-    /// （protocols §3：不結束 ACT 程序）。
+    /// `on_exit(帳號 id, pid, 錯誤)` 通知，錯誤與同步回錯時相同（照用舊外部包時記下並改成請更新外部包）。呼叫端在
+    /// 啟動的後續步驟（含收起視窗）都做完後才呼叫，撤銷與通知一定在那之後。ACT 連動指令檔由 `ActTargets` 原本就在等的
+    /// 遊戲結束切回；已開起的 ACT 不關（protocols §3：不結束 ACT 程序）。
     pub async fn finish(self, paths: &AppPaths, on_exit: impl FnOnce(&str, u32, &AppError)) {
         let Self {
             account_id,
             profile_id,
             process,
+            stale_pack,
             watch,
         } = self;
         let watched = watch.await.unwrap_or_else(|e| {
@@ -300,6 +310,7 @@ impl EarlyExitWatch {
             Ok(())
         });
         if let Err(e) = watched {
+            let e = global::shadow::stale_failure(&paths.external_pack_failure_file(), stale_pack.as_ref(), e);
             revoke_running(paths, &account_id, profile_id.as_deref(), &process);
             on_exit(&account_id, process.pid, &e);
         }
@@ -370,7 +381,7 @@ pub async fn launch_account(
     }
 
     let prepared;
-    let (game_args, game_exe, pack_warning, play_time) = match region {
+    let (game_args, game_exe, pack_warning, stale_pack, play_time) = match region {
         Region::Global => {
             emit_stage(app, account_id, "檢查國際服 boot 版本");
             global::check_boot(&install).await?;
@@ -411,8 +422,9 @@ pub async fn launch_account(
             let launch = {
                 let (app, account_id) = (app.clone(), account_id.to_string());
                 let (settings, install) = (config.external_pack.clone(), install.clone());
+                let failure_file = paths.external_pack_failure_file();
                 tokio::task::spawn_blocking(move || {
-                    global::shadow::launch_exe(&settings, &install, |root, pack| {
+                    global::shadow::launch_exe(&settings, &install, &failure_file, |root, pack| {
                         emit_stage(&app, &account_id, "建立影子資料夾（可能跳出 UAC）");
                         global::shadow::rebuild(root, &install, pack)
                     })
@@ -421,12 +433,13 @@ pub async fn launch_account(
                 .unwrap_or_else(|e| global::shadow::LaunchExe {
                     exe: game_exe,
                     warning: Some(format!("外部包沒有套用（{e}），這次以原版遊戲啟動")),
+                    stale: None,
                 })
             };
             // 參數以當下的 tick 加密（protocols §1.2），在準備衛月之後、啟動之前才產生。
             let game_version = crate::game::game_version(&install)?;
             let args = global::launch_args(&session, &game_version, account.language, &extra_args);
-            (args, launch.exe, launch.warning, None)
+            (args, launch.exe, launch.warning, launch.stale, None)
         }
         Region::Tw => {
             emit_stage(app, account_id, &format!("檢查{region}遊戲版本"));
@@ -450,12 +463,12 @@ pub async fn launch_account(
             drop(dialog);
             let checked = checked?;
             let session = update::require_up_to_date(pending, region, &install, checked)?;
-            (tw::launch_args(&session, &extra_args), game_exe, None, Some(session.play_time))
+            (tw::launch_args(&session, &extra_args), game_exe, None, None, Some(session.play_time))
         }
     };
 
     emit_stage(app, account_id, "啟動遊戲");
-    let (process, dalamud_version, profile_usage_warning) = match (&profile, prepared) {
+    let started = match (&profile, prepared) {
         (Some(p), Some(prepared)) => {
             let profile_paths = dalamud::ensure_profile_paths(paths, p)?;
             let language = match region {
@@ -474,13 +487,17 @@ pub async fn launch_account(
                 mode: prepared.inject_mode,
                 plugins: options.plugins,
             };
-            let process = dalamud::launch_with_dalamud(&request).await?;
-            let warning = dalamud::mark_running_or_warn(paths, &p.id, &process);
-            (process, Some(prepared.version), warning)
+            dalamud::launch_with_dalamud(&request).await.map(|process| {
+                let warning = dalamud::mark_running_or_warn(paths, &p.id, &process);
+                (process, Some(prepared.version), warning)
+            })
         }
-        _ => (dalamud::launch_plain(&game_exe, &game_args).await?, None, None),
+        _ => dalamud::launch_plain(&game_exe, &game_args).await.map(|process| (process, None, None)),
     };
-    let early_exit = EarlyExitWatch::start(account_id, profile.as_ref().map(|p| p.id.clone()), process);
+    // 照用舊外部包而遊戲沒能啟動時記下這一組（protocols §1.6「啟動」不一致），錯誤改成請更新外部包。
+    let (process, dalamud_version, profile_usage_warning) = started
+        .map_err(|e| global::shadow::stale_failure(&paths.external_pack_failure_file(), stale_pack.as_ref(), e))?;
+    let early_exit = EarlyExitWatch::start(account_id, profile.as_ref().map(|p| p.id.clone()), process, stale_pack);
     // 帳號執行紀錄只供畫面顯示；遊戲已經開起來，寫失敗不能回報成啟動失敗（使用者會重試、開出第二個遊戲）。
     let _ = dalamud::mark_account_running(paths, account_id, &process);
     // 角色使用標記只供畫面輔助辨認，等待與判定的錯誤只記 log。
@@ -788,7 +805,7 @@ mod tests {
         dalamud::mark_account_running(&paths, "a1", &game).expect("mark account");
         dalamud::mark_account_running(&paths, "a2", &me).expect("mark other account");
 
-        let watch = EarlyExitWatch::start("a1", Some("p1".into()), game);
+        let watch = EarlyExitWatch::start("a1", Some("p1".into()), game, None);
         child.kill().expect("kill");
         child.wait().expect("reap");
         let mut notified = None;
@@ -816,6 +833,7 @@ mod tests {
             account_id: "a1".into(),
             profile_id: Some("p1".into()),
             process: game,
+            stale_pack: None,
             watch: tokio::spawn(async { Ok(()) }),
         };
         watch.finish(&paths, |_, _, e| panic!("不應通知：{e}")).await;

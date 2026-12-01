@@ -247,7 +247,7 @@ export interface LaunchOutcome {
   actWarning: string | null;
   /** 遊戲已啟動，但 ACT 連動指令檔沒寫成的原因（完整句子）；寫成為 null。 */
   actTargetWarning: string | null;
-  /** 國際服外部包已開啟，但這次以原版遊戲啟動的原因（完整句子；過期、讀不到、沒同意 UAC 等）；有套用或沒開啟為 null。 */
+  /** 國際服外部包已開啟，但這次以原版遊戲啟動的原因（完整句子；讀不到、沒同意 UAC、上次照用舊包沒能啟動等），或照用了版本不符的舊外部包的提示；有套用最新的包或沒開啟為 null。 */
   packWarning: string | null;
   /** 繁中服這次登入時的剩餘遊戲時間文字（例「剩餘約 30 天」，取不到是「無法取得」）；國際服為 null。 */
   playTime: string | null;

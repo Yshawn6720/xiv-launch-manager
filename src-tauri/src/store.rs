@@ -374,6 +374,10 @@ impl AppPaths {
     pub fn character_usage_file(&self) -> PathBuf {
         self.root.join("state").join("character_usage.json")
     }
+    /// `state/external_pack_failure.json`：照用舊外部包後遊戲沒能啟動的那一組（`global::shadow`、protocols §1.6「啟動」）。
+    pub fn external_pack_failure_file(&self) -> PathBuf {
+        self.root.join("state").join("external_pack_failure.json")
+    }
     /// 下載與解壓的暫存區；與正式目錄同一磁碟，rename 才是原子的。
     pub fn staging_dir(&self) -> PathBuf {
         self.root.join("staging")
