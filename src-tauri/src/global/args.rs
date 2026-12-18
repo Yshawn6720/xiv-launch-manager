@@ -72,8 +72,7 @@ pub fn launch_args(
 mod tests {
     use super::*;
 
-    /// XL 7.0.20 `ArgumentBuilder.BuildEncrypted`＋`LegacyBlowfish` 產出的對照向量
-    /// （C:/dev-tmp/scratch/xiv-oracle/vectors.tsv）。
+    /// XL 7.0.20 `ArgumentBuilder.BuildEncrypted`＋`LegacyBlowfish` 產出的對照向量。
     const VECTORS: &[(u32, &str, &str)] = &[
         (0, "launch", "//**sqex0003dDvxpwp6Q4Cu1Mf6pIYrV_IN8zx1PxJfur658Tc90lHJJo6rx_wuyU8AGCr0spP-VLNHUog9SIQTPN8YcJn9-Rru9B6cFiArnUsYf4O_2ySs6p2Dfhr4RZFFe4bYQRPerOqdg34a-EWRRXuG2EET3p3i-80ggR3ZBVwIRdjbRRrHPFIaPezT7WD8M-Q3-qkJgvUHKdgMFNmcnZNl6OYrNOIW9ZFdexdvO0DkovqwY9pd7kQLGstugtKSR4-GWac30_gBZZ6KqbmLPRUk0Cajdw**f**//"),
         (0, "spaced", "//**sqex0003dDvxpwp6Q4D309rzBCLHL8I_tFVbZj-5f**//"),

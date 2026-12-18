@@ -250,18 +250,30 @@ async fn download(
     }
     let response = send(client.get(url), stage, cancel).await?;
     check_length(&response, expected, stage)?;
-    let Some(total) = parallel_size(&response) else {
-        return stream_to_file(response, dest, stage, progress, cancel).await;
-    };
-    let final_url = response.url().clone();
-    // 只需要標頭；丟棄回應會關掉這條連線，各段另開連線。
-    drop(response);
-    if download_ranges(client, &final_url, dest, total, stage, progress, cancel).await? {
-        return Ok(total);
+    if let Some(done) = transfer(client, response, dest, stage, progress, cancel).await? {
+        return Ok(done);
     }
     let response = send(client.get(url), stage, cancel).await?;
     check_length(&response, expected, stage)?;
     stream_to_file(response, dest, stage, progress, cancel).await
+}
+
+/// 首個整檔回應已取得。只有分段回應不符才回 None，交呼叫端重新請求整檔。
+pub(super) async fn transfer(
+    client: &reqwest::Client,
+    response: reqwest::Response,
+    dest: &Path,
+    stage: &str,
+    progress: &ProgressFn,
+    cancel: &CancelToken,
+) -> AppResult<Option<u64>> {
+    let Some(total) = parallel_size(&response) else {
+        return stream_to_file(response, dest, stage, progress, cancel).await.map(Some);
+    };
+    let final_url = response.url().clone();
+    // 只需要標頭；丟棄回應會關掉這條連線，各段另開連線。
+    drop(response);
+    Ok(download_ranges(client, &final_url, dest, total, stage, progress, cancel).await?.then_some(total))
 }
 
 /// 長度事先已知時，整檔回應的 `Content-Length` 須正好是該長度（缺 `Content-Length` 也算不符）。
@@ -303,7 +315,7 @@ fn parallel_size(response: &reqwest::Response) -> Option<u64> {
 }
 
 /// 單連線串流寫入 `dest`（覆寫）。
-async fn stream_to_file(
+pub(super) async fn stream_to_file(
     mut response: reqwest::Response,
     dest: &Path,
     stage: &str,
