@@ -1,6 +1,7 @@
 //! 衛月 profile 目錄與佔用紀錄（protocols §3）。
 //!
-//! 佔用紀錄 `state/profiles_running.json`：profile_id → `[{pid, created}, …]`（共用時多筆，protocols §3）；
+//! 佔用紀錄 `state/profiles_running.json`：profile_id → `[{pid, created, dir}, …]`（共用時多筆；`dir` 是啟動當時的
+//! 衛月資料夾，佔用依 id 或資料夾判定，protocols §3）；
 //! `state/accounts_running.json`：account_id → `{pid, created}`（帶不帶衛月都記）。pid 會被系統重用，所以判斷
 //! 「仍在執行」時 pid 與程序建立時間都要相符；任何查找都只用本程式取得的 pid，不按程序名。寫入時順便清掉已結束者。
 //! 讀改寫在本模組的鎖內完成：登入在 app-wide mutex 內記錄，背景觀察到遊戲提早結束時在 mutex 外撤銷
@@ -224,7 +225,7 @@ pub async fn duplicate_profile_data(
     paths: &AppPaths,
     source: &Profile,
     new_id: &str,
-    progress: &ProgressFn,
+    progress: &ProgressFn<'_>,
     cancel: &CancelToken,
 ) -> AppResult<DuplicateReport> {
     let from = profile_data_dir(paths, source)?;
@@ -264,7 +265,7 @@ pub async fn duplicate_profile_data(
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| AppError::io("建立 profiles 目錄", e))?;
         }
-        fs::rename(&content, &target).map_err(|e| AppError::io("建立設定檔資料夾", e))?;
+        install::rename_retrying(&content, &target).map_err(|e| AppError::io("建立設定檔資料夾", e))?;
         Ok(DuplicateReport {
             skipped_links: plan.skipped_links,
         })
@@ -416,8 +417,18 @@ pub fn terminate(pid: u32) -> AppResult<()> {
 }
 
 type RunningMap = BTreeMap<String, GameProcess>;
-/// profile_id → 使用中的遊戲程序；共用時多筆。
-type ProfileUsers = BTreeMap<String, Vec<GameProcess>>;
+/// 佔用紀錄的一筆：遊戲程序與啟動當時的衛月資料夾（舊版寫的紀錄沒有 `dir`，只能認 id）。同一個資料夾重新匯入
+/// 會拿到新的 id，所以佔用判定同時比對資料夾（protocols §3）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ProfileUse {
+    #[serde(flatten)]
+    process: GameProcess,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dir: Option<PathBuf>,
+}
+
+/// profile_id → 使用中的遊戲；共用時多筆。
+type ProfileUsers = BTreeMap<String, Vec<ProfileUse>>;
 /// 只補記寫入失敗的遊戲；根目錄分開，避免不同資料目錄互相影響。
 static UNRECORDED: Mutex<BTreeMap<PathBuf, ProfileUsers>> = Mutex::new(BTreeMap::new());
 
@@ -434,12 +445,17 @@ fn read_profile_records(file: &Path) -> AppResult<ProfileUsers> {
     }
 }
 
-/// `accounts_running.json` 只用於畫面顯示與 ACT 切回（沒有佔用判斷依賴它）：內容損毀（例如寫到一半斷電）視為
-/// 沒有紀錄，下次寫入時整檔覆蓋。讀檔本身失敗仍回錯誤。
+/// 缺檔是首次使用；只有內容損毀才回 None，讓設定畫面能區分兩者。
+fn parse_account_records(file: &Path) -> AppResult<Option<RunningMap>> {
+    Ok(match read_optional(file)? {
+        None => Some(RunningMap::new()),
+        Some(bytes) => serde_json::from_slice(&bytes).ok(),
+    })
+}
+
+/// 輪詢、ACT 切回與下次寫入仍可從空紀錄恢復；不吞讀檔錯誤。
 fn read_account_records(file: &Path) -> AppResult<RunningMap> {
-    Ok(read_optional(file)?
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default())
+    Ok(parse_account_records(file)?.unwrap_or_default())
 }
 
 /// 讀整個檔案；不存在回 `None`。
@@ -454,58 +470,93 @@ fn read_optional(file: &Path) -> AppResult<Option<Vec<u8>>> {
     }
 }
 
-/// 該 profile 是否正被至少一個仍在執行的遊戲使用；已結束的紀錄視為不存在。
-pub fn profile_in_use(paths: &AppPaths, profile_id: &str) -> AppResult<bool> {
-    Ok(read_profile_records(&paths.profiles_running_file())?
-        .get(profile_id)
-        .is_some_and(|users| users.iter().any(is_alive))
-        || UNRECORDED.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(paths.root())
-            .and_then(|profiles| profiles.get(profile_id))
-            .is_some_and(|users| users.iter().any(is_alive)))
+fn alive(user: &ProfileUse) -> bool {
+    is_alive(&user.process)
 }
 
-/// 正被至少一個仍在執行的遊戲使用的 profile id（依 id 排序）；已結束的只略過不寫回（讀取端不持有 launch mutex）。
-pub fn profiles_in_use(paths: &AppPaths) -> AppResult<Vec<String>> {
-    let mut active: Vec<_> = read_profile_records(&paths.profiles_running_file())?
-        .into_iter()
-        .filter(|(_, users)| users.iter().any(is_alive))
-        .map(|(id, _)| id)
+/// 資料夾比對鍵：Windows 路徑不分大小寫，結尾的分隔符不算。
+fn folder_key(dir: &Path) -> String {
+    dir.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase()
+}
+
+/// `profile` 目前的資料夾比對鍵；id 不合法（不會有資料夾）時只能認 id。
+fn profile_key(paths: &AppPaths, profile: &Profile) -> Option<String> {
+    profile_data_dir(paths, profile).ok().map(|dir| folder_key(&dir))
+}
+
+/// `records` 裡是否有仍在執行的遊戲在用這個 profile：同 id，或紀錄的資料夾與它目前的資料夾相同。
+fn used_in(records: &ProfileUsers, id: &str, key: Option<&str>) -> bool {
+    records.iter().any(|(recorded, users)| {
+        users.iter().any(|user| {
+            let same_folder = || matches!((key, &user.dir), (Some(key), Some(dir)) if folder_key(dir) == key);
+            (recorded == id || same_folder()) && alive(user)
+        })
+    })
+}
+
+/// 只記在記憶體的使用中是否含這個 profile（同 [`used_in`]）。
+fn unrecorded_use(paths: &AppPaths, id: &str, key: Option<&str>) -> bool {
+    UNRECORDED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(paths.root())
+        .is_some_and(|records| used_in(records, id, key))
+}
+
+/// 該 profile 是否正被至少一個仍在執行的遊戲使用（依 id 或它的資料夾）；已結束的紀錄視為不存在。
+pub fn profile_in_use(paths: &AppPaths, profile: &Profile) -> AppResult<bool> {
+    let records = read_profile_records(&paths.profiles_running_file())?;
+    let key = profile_key(paths, profile);
+    Ok(used_in(&records, &profile.id, key.as_deref()) || unrecorded_use(paths, &profile.id, key.as_deref()))
+}
+
+/// `profiles` 之中正被至少一個仍在執行的遊戲使用的 profile id（同 [`profile_in_use`]，依 id 排序）；已結束的
+/// 只略過不寫回（讀取端不持有 launch mutex）。
+pub fn profiles_in_use(paths: &AppPaths, profiles: &[Profile]) -> AppResult<Vec<String>> {
+    let records = read_profile_records(&paths.profiles_running_file())?;
+    let mut active: Vec<String> = profiles
+        .iter()
+        .filter(|p| {
+            let key = profile_key(paths, p);
+            used_in(&records, &p.id, key.as_deref()) || unrecorded_use(paths, &p.id, key.as_deref())
+        })
+        .map(|p| p.id.clone())
         .collect();
-    if let Some(profiles) = UNRECORDED.lock().unwrap_or_else(PoisonError::into_inner).get(paths.root()) {
-        for (id, users) in profiles {
-            if let Err(index) = active.binary_search(id) && users.iter().any(is_alive) {
-                active.insert(index, id.clone());
-            }
-        }
-    }
+    active.sort();
     Ok(active)
 }
 
-/// 注入成功後記錄 profile 佔用；同一 profile 已有別的遊戲在用時並列記錄（共用）。
-pub fn mark_running(paths: &AppPaths, profile_id: &str, process: &GameProcess) -> AppResult<()> {
+/// 這次啟動的紀錄：遊戲程序與 profile 當下的資料夾。
+fn profile_use(paths: &AppPaths, profile: &Profile, process: &GameProcess) -> ProfileUse {
+    ProfileUse {
+        process: *process,
+        dir: profile_data_dir(paths, profile).ok(),
+    }
+}
+
+/// 注入成功後記錄 profile 佔用（含當下的資料夾）；同一 profile 已有別的遊戲在用時並列記錄（共用）。
+pub fn mark_running(paths: &AppPaths, profile: &Profile, process: &GameProcess) -> AppResult<()> {
     let _records = RECORDS.lock().unwrap_or_else(PoisonError::into_inner);
     let file = paths.profiles_running_file();
     let mut running = read_profile_records(&file)?;
     for users in running.values_mut() {
-        users.retain(is_alive);
+        users.retain(alive);
     }
     running.retain(|_, users| !users.is_empty());
-    running.entry(profile_id.to_string()).or_default().push(*process);
+    running.entry(profile.id.clone()).or_default().push(profile_use(paths, profile, process));
     store::write_json_atomic(&file, &running)
 }
 
-pub fn mark_running_or_warn(paths: &AppPaths, profile_id: &str, process: &GameProcess) -> Option<String> {
-    let error = mark_running(paths, profile_id, process).err()?;
+pub fn mark_running_or_warn(paths: &AppPaths, profile: &Profile, process: &GameProcess) -> Option<String> {
+    let error = mark_running(paths, profile, process).err()?;
     eprintln!("無法寫入 Dalamud 設定檔佔用紀錄：{error}");
     let mut unrecorded = UNRECORDED.lock().unwrap_or_else(PoisonError::into_inner);
     let profiles = unrecorded.entry(paths.root().to_path_buf()).or_default();
     profiles.retain(|_, users| {
-        users.retain(is_alive);
+        users.retain(alive);
         !users.is_empty()
     });
-    profiles.entry(profile_id.to_string()).or_default().push(*process);
+    profiles.entry(profile.id.clone()).or_default().push(profile_use(paths, profile, process));
     Some("Dalamud 設定檔佔用紀錄沒寫成；本程式重開前仍會把它當成使用中，重開後請自行確認沒有共用".into())
 }
 
@@ -518,7 +569,7 @@ pub fn unmark_running(paths: &AppPaths, profile_id: &str, process: &GameProcess)
         return Ok(());
     };
     let before = users.len();
-    users.retain(|p| p != process);
+    users.retain(|user| &user.process != process);
     if users.len() == before {
         return Ok(());
     }
@@ -572,10 +623,15 @@ pub fn account_processes(paths: &AppPaths) -> AppResult<BTreeMap<String, GamePro
     read_account_records(&paths.accounts_running_file())
 }
 
-/// 遊戲仍在執行的帳號 id。
+/// 設定畫面需要提示紀錄損毀，不能與正常沒有遊戲在執行混為一談。
 pub fn running_accounts(paths: &AppPaths) -> AppResult<Vec<String>> {
-    Ok(running_account_pids(paths)?
+    let records = parse_account_records(&paths.accounts_running_file())?.ok_or_else(|| AppError::Io {
+        context: "讀取 accounts_running.json".into(),
+        message: "內容損毀，下次啟動遊戲時會重建紀錄".into(),
+    })?;
+    Ok(records
         .into_iter()
+        .filter(|(_, process)| is_alive(process))
         .map(|(id, _)| id)
         .collect())
 }
@@ -594,6 +650,19 @@ mod tests {
             data_dir,
             share_confirmed: false,
         }
+    }
+
+    /// 本程式管理的 profile（資料在 `profiles\<id>\`）。
+    fn p(id: &str) -> Profile {
+        profile(id, None)
+    }
+
+    fn all(ids: &[&str]) -> Vec<Profile> {
+        ids.iter().map(|id| p(id)).collect()
+    }
+
+    fn processes(users: &[ProfileUse]) -> Vec<GameProcess> {
+        users.iter().map(|user| user.process).collect()
     }
 
     #[test]
@@ -649,7 +718,8 @@ mod tests {
             created: 1,
         };
 
-        let mut seeded = ProfileUsers::new();
+        // 舊版格式（沒有 `dir`）：照讀、只認 id。
+        let mut seeded = BTreeMap::<String, Vec<GameProcess>>::new();
         seeded.insert("wrong-time".into(), vec![reused]);
         seeded.insert("no-such-pid".into(), vec![exited]);
         seeded.insert("alive".into(), vec![me]);
@@ -657,25 +727,27 @@ mod tests {
         seeded.insert("shared".into(), vec![me, exited]);
         store::write_json_atomic(&paths.profiles_running_file(), &seeded).expect("seed");
 
-        assert!(!profile_in_use(&paths, "wrong-time").expect("read"));
-        assert!(!profile_in_use(&paths, "no-such-pid").expect("read"));
-        assert!(!profile_in_use(&paths, "never-ran").expect("read"));
-        assert!(profile_in_use(&paths, "alive").expect("read"));
-        assert!(profile_in_use(&paths, "shared").expect("read"));
-        assert_eq!(profiles_in_use(&paths).expect("read"), ["alive", "shared"]);
+        assert!(!profile_in_use(&paths, &p("wrong-time")).expect("read"));
+        assert!(!profile_in_use(&paths, &p("no-such-pid")).expect("read"));
+        assert!(!profile_in_use(&paths, &p("never-ran")).expect("read"));
+        assert!(profile_in_use(&paths, &p("alive")).expect("read"));
+        assert!(profile_in_use(&paths, &p("shared")).expect("read"));
+        let ids = all(&["wrong-time", "no-such-pid", "never-ran", "alive", "shared"]);
+        assert_eq!(profiles_in_use(&paths, &ids).expect("read"), ["alive", "shared"]);
 
-        mark_running(&paths, "new", &me).expect("write");
+        mark_running(&paths, &p("new"), &me).expect("write");
         let after = read_profile_records(&paths.profiles_running_file()).expect("read");
         assert_eq!(
             after.keys().map(String::as_str).collect::<Vec<_>>(),
             ["alive", "new", "shared"]
         );
-        assert_eq!(after["shared"], [me]);
+        assert_eq!(processes(&after["shared"]), [me]);
+        assert_eq!(after["new"][0].dir.as_deref(), Some(paths.profile_dir("new").as_path()));
 
         // 再有遊戲用同一個 profile：並列記錄，不取代先開的。
-        mark_running(&paths, "alive", &reused).expect("share");
+        mark_running(&paths, &p("alive"), &reused).expect("share");
         let shared = read_profile_records(&paths.profiles_running_file()).expect("read");
-        assert_eq!(shared["alive"], [me, reused]);
+        assert_eq!(processes(&shared["alive"]), [me, reused]);
 
         // 帳號紀錄同樣：讀取只回仍在執行者，寫入時清掉已結束者。
         let mut accounts = RunningMap::new();
@@ -712,17 +784,80 @@ mod tests {
             .spawn()
             .expect("start stand-in game");
         let game = process_identity(child.id()).expect("identity").expect("stand-in alive");
-        let warning = mark_running_or_warn(&paths, "p1", &game);
-        let in_use = profile_in_use(&paths, "p1").expect("read while locked");
-        let profiles = profiles_in_use(&paths).expect("list while locked");
+        let warning = mark_running_or_warn(&paths, &p("p1"), &game);
+        let in_use = profile_in_use(&paths, &p("p1")).expect("read while locked");
+        let profiles = profiles_in_use(&paths, &all(&["p1"])).expect("list while locked");
         child.kill().expect("kill");
         child.wait().expect("reap");
 
         assert!(matches!(warning.as_deref(), Some(text) if text.contains("重開後")), "{warning:?}");
         assert!(in_use);
         assert_eq!(profiles, ["p1"]);
-        assert!(!profile_in_use(&paths, "p1").expect("read after exit"));
-        assert!(profiles_in_use(&paths).expect("list after exit").is_empty());
+        assert!(!profile_in_use(&paths, &p("p1")).expect("read after exit"));
+        assert!(profiles_in_use(&paths, &all(&["p1"])).expect("list after exit").is_empty());
+    }
+
+    /// 遊戲開著時把設定檔刪掉、再把同一個資料夾匯回來（新 id）：依資料夾仍算使用中（路徑大小寫、結尾分隔符
+    /// 不同也算同一個）；別的資料夾、本程式管理的其他設定檔不受影響；遊戲結束後都回到未使用。記錄寫不進去、
+    /// 只記在記憶體時同樣依資料夾判定。
+    #[test]
+    fn reimported_folder_counts_as_in_use_by_folder_not_only_id() {
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::new(dir.path().join("app"));
+        let folder = dir.path().join("XIVLauncher");
+        fs::create_dir_all(&folder).expect("mkdir");
+        let original = profile("old-id", Some(folder.clone()));
+        let reimported = profile("new-id", Some(PathBuf::from(format!(
+            "{}\\",
+            folder.display().to_string().to_uppercase()
+        ))));
+        let other = profile("other", Some(dir.path().join("TC")));
+        let managed = p("managed");
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let spawn = || {
+            Command::new(Path::new(&system_root).join(r"System32\waitfor.exe"))
+                .args(["/t", "120", &format!("xlm{}", uuid::Uuid::new_v4().simple())])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("start stand-in game")
+        };
+        let mut child = spawn();
+        let game = process_identity(child.id()).expect("identity").expect("stand-in alive");
+        mark_running(&paths, &original, &game).expect("mark");
+
+        // 原本的設定檔已不在設定裡（被刪掉），只剩重新匯入的那個。
+        let config = vec![reimported.clone(), other.clone(), managed.clone()];
+        let in_use = profile_in_use(&paths, &reimported).expect("read");
+        let listed = profiles_in_use(&paths, &config).expect("list");
+        let other_in_use = profile_in_use(&paths, &other).expect("read other");
+        let managed_in_use = profile_in_use(&paths, &managed).expect("read managed");
+
+        // 記錄寫不進去時（只記在記憶體）同樣依資料夾判定。
+        let unrecorded_paths = AppPaths::new(dir.path().join("app2"));
+        let blocker = unrecorded_paths.profiles_running_file();
+        fs::create_dir_all(&blocker).expect("records path is a directory");
+        let mut second = spawn();
+        let second_game = process_identity(second.id()).expect("identity").expect("stand-in alive");
+        let warning = mark_running_or_warn(&unrecorded_paths, &original, &second_game);
+        fs::remove_dir(&blocker).expect("unblock");
+        let unrecorded_in_use = profile_in_use(&unrecorded_paths, &reimported).expect("read unrecorded");
+
+        child.kill().expect("kill");
+        child.wait().expect("reap");
+        second.kill().expect("kill");
+        second.wait().expect("reap");
+
+        assert!(in_use, "同一資料夾重新匯入的設定檔要算使用中");
+        assert_eq!(listed, ["new-id"]);
+        assert!(!other_in_use);
+        assert!(!managed_in_use);
+        assert!(warning.is_some());
+        assert!(unrecorded_in_use, "只記在記憶體的使用也依資料夾判定");
+        assert!(!profile_in_use(&paths, &reimported).expect("read after exit"));
+        assert!(!profile_in_use(&unrecorded_paths, &reimported).expect("read after exit"));
     }
 
     /// 撤銷只刪同一程序的那一筆：共用中的其他遊戲、已換成別的程序（例如之後又登入）的帳號紀錄、其他項目都不動。
@@ -737,17 +872,17 @@ mod tests {
             pid: me.pid,
             created: me.created.wrapping_add(1),
         };
-        mark_running(&paths, "p1", &me).expect("write");
-        mark_running(&paths, "p2", &me).expect("write");
+        mark_running(&paths, &p("p1"), &me).expect("write");
+        mark_running(&paths, &p("p2"), &me).expect("write");
         // 最後寫：寫入前的剔除不會清掉這筆已結束的替身。
-        mark_running(&paths, "p1", &earlier).expect("share");
+        mark_running(&paths, &p("p1"), &earlier).expect("share");
         mark_account_running(&paths, "acc", &me).expect("write");
 
         unmark_running(&paths, "p1", &earlier).expect("one of shared");
         unmark_account_running(&paths, "acc", &earlier).expect("replaced");
         let profiles = read_profile_records(&paths.profiles_running_file()).expect("read");
-        assert_eq!(profiles["p1"], [me]);
-        assert_eq!(profiles["p2"], [me]);
+        assert_eq!(processes(&profiles["p1"]), [me]);
+        assert_eq!(processes(&profiles["p2"]), [me]);
         assert_eq!(running_accounts(&paths).expect("read"), ["acc"]);
 
         unmark_running(&paths, "p1", &earlier).expect("already gone");
@@ -797,7 +932,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_account_records_read_as_empty_and_are_overwritten() {
+    fn corrupt_account_records_warn_in_config_and_recover_on_launch() {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = AppPaths::new(dir.path().to_path_buf());
         let me = process_identity(std::process::id())
@@ -807,6 +942,7 @@ mod tests {
         fs::create_dir_all(file.parent().expect("state dir")).expect("mkdir");
         fs::write(&file, b"{\"acc\":{\"pid\":1,").expect("write truncated");
 
+        assert!(running_accounts(&paths).is_err());
         assert!(running_account_pids(&paths).expect("corrupt reads as empty").is_empty());
         assert!(account_processes(&paths).expect("corrupt reads as empty").is_empty());
         mark_account_running(&paths, "acc", &me).expect("overwrite");
@@ -824,8 +960,8 @@ mod tests {
         fs::create_dir_all(file.parent().expect("state dir")).expect("mkdir");
         fs::write(&file, b"{\"p1\":{\"pid\":1,").expect("write truncated");
 
-        assert!(profile_in_use(&paths, "p1").is_err(), "佔用判斷不把損毀當成沒人用");
-        assert!(mark_running(&paths, "p1", &me).is_err(), "不覆蓋損毀的佔用紀錄");
+        assert!(profile_in_use(&paths, &p("p1")).is_err(), "佔用判斷不把損毀當成沒人用");
+        assert!(mark_running(&paths, &p("p1"), &me).is_err(), "不覆蓋損毀的佔用紀錄");
         assert_eq!(fs::read(&file).expect("read"), b"{\"p1\":{\"pid\":1,");
     }
 

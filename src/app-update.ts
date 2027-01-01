@@ -1,5 +1,5 @@
 import { check, type Update } from "@tauri-apps/plugin-updater";
-import { api } from "./api";
+import { api, CANCELLED_MESSAGE } from "./api";
 import { errorText, h, run, say, setConfig } from "./app";
 import { installing } from "./dalamud";
 import { gameUpdating, integrityCheck } from "./game-update";
@@ -58,6 +58,7 @@ interface AppUpdateView {
   progress: HTMLElement;
   progressText: HTMLElement;
   progressBar: HTMLProgressElement;
+  cancel: HTMLButtonElement;
 }
 
 /** 標題列右端、版本號右邊的更新入口：只建一次，之後就地更新，重繪不會收起展開中的更新說明。沒有「稍後」：不擋畫面，也就不必關。 */
@@ -65,7 +66,16 @@ function appUpdateView(): AppUpdateView {
   const reason = h("span", { class: "app-update-note", id: "app-update-reason" });
   const progressText = h("span");
   const progressBar = h("progress", { "aria-label": "下載更新" });
-  const progress = h("div", { class: "app-update-progress" }, progressText, progressBar);
+  // progress-cancel 不受 run() 鎖定：下載期間要按得到。
+  const cancel = h("button", { class: "secondary progress-cancel", type: "button" }, "取消");
+  cancel.addEventListener("click", () => {
+    cancel.disabled = true;
+    api.cancelDalamudDownload().catch((e: unknown) => {
+      cancel.disabled = false;
+      say(errorText(e), "error");
+    });
+  });
+  const progress = h("div", { class: "app-update-progress" }, progressText, progressBar, cancel);
   // 更新說明來自 latest.json（未簽章），一律當純文字顯示；浮在畫面上，不推擠標題列與主畫面。
   const summary = h("summary", {}, "更新說明");
   const notesBody = h("div", { class: "app-update-notes-body" });
@@ -79,7 +89,7 @@ function appUpdateView(): AppUpdateView {
   go.addEventListener("click", startAppUpdate);
   const root = h("div", { class: "app-update", role: "group", "aria-label": "程式更新" }, notes, reason, progress, go);
   root.hidden = true;
-  return { root, notes, notesBody, go, reason, progress, progressText, progressBar };
+  return { root, notes, notesBody, go, reason, progress, progressText, progressBar, cancel };
 }
 
 const appUpdateEntry = appUpdateView();
@@ -106,6 +116,7 @@ export function paintAppUpdate(): void {
   if (updating) {
     v.reason.hidden = true;
     const { done, total, finished } = updating;
+    v.cancel.hidden = finished;
     if (finished) {
       v.progressText.textContent = UPDATE_INSTALLING_TEXT;
       v.progressBar.removeAttribute("value");
@@ -165,6 +176,7 @@ function startAppUpdate(): void {
     updating = progress;
     updateFailed = false;
     appUpdateEntry.notes.open = false;
+    appUpdateEntry.cancel.disabled = false;
     paintAppUpdate();
     try {
       // 後端重新查一次最新版，分段下載、驗簽後才安裝（plugin 的 downloadAndInstall 只開一條連線）。
@@ -179,6 +191,7 @@ function startAppUpdate(): void {
       });
     } catch (e) {
       updating = null;
+      if (errorText(e) === CANCELLED_MESSAGE) throw e;
       updateFailed = true;
       throw new Error(`更新失敗：${errorText(e)}`);
     }

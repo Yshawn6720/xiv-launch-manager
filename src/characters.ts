@@ -118,6 +118,7 @@ export function renderCharacters(): void {
     },
   });
   root.replaceChildren(
+    ...(list.warning ? [h("p", { class: "login-alert callout", role: "status" }, list.warning)] : []),
     transferBlock(list),
     tablist,
     h(

@@ -63,6 +63,22 @@ pub fn load(paths: &AppPaths) -> AppResult<UsageFile> {
     read(&paths.character_usage_file())
 }
 
+/// 「角色」分頁用：標記只供畫面辨認，讀不到時用空標記繼續列出角色與備份，另回一句給畫面的說明。
+pub fn load_for_display(paths: &AppPaths) -> (UsageFile, Option<String>) {
+    match load(paths) {
+        Ok(marks) => (marks, None),
+        Err(e) => {
+            eprintln!("略過角色使用標記：{e}");
+            let file = paths.character_usage_file();
+            let notice = format!(
+                "角色使用標記讀不到（{e}），這次不顯示「最後由哪個帳號使用」；角色與備份照常可用。關閉所有遊戲後刪除「{}」可清除這個提示",
+                file.display()
+            );
+            (UsageFile::default(), Some(notice))
+        }
+    }
+}
+
 /// 檔案不存在＝沒有標記；格式錯誤回報錯誤（不覆寫）。
 fn read(file: &Path) -> AppResult<UsageFile> {
     match fs::read(file) {
@@ -222,6 +238,31 @@ impl UsageWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 標記檔不存在：空標記、不提示；內容壞掉或被佔用：空標記加說明（含檔名），檔案不動。
+    #[test]
+    fn unreadable_marks_degrade_to_empty_with_a_notice() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        let (marks, notice) = load_for_display(&paths);
+        assert!(marks.global.is_empty() && marks.tw.is_empty());
+        assert_eq!(notice, None);
+
+        let file = paths.character_usage_file();
+        fs::create_dir_all(file.parent().expect("state dir")).expect("mkdir");
+        fs::write(&file, b"{\"tw\":{").expect("corrupt");
+        let (marks, notice) = load_for_display(&paths);
+        assert!(marks.tw.is_empty());
+        assert!(matches!(&notice, Some(text) if text.contains("character_usage.json")), "{notice:?}");
+        assert_eq!(fs::read(&file).expect("read"), b"{\"tw\":{");
+
+        fs::write(&file, b"{}").expect("valid");
+        let _locked = fs::OpenOptions::new().read(true).share_mode(0).open(&file).expect("lock");
+        let (_, notice) = load_for_display(&paths);
+        assert!(matches!(&notice, Some(text) if text.contains("character_usage.json")), "{notice:?}");
+    }
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)

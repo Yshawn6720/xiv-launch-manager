@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::WIN32_ERROR;
@@ -416,6 +416,22 @@ pub fn write_json_atomic<T: Serialize>(file: &Path, value: &T) -> AppResult<()> 
     write_replace(file, &bytes).map_err(|e| AppError::io(format!("寫入 {}", file.display()), e))
 }
 
+/// 防毒軟體、索引服務掃描剛寫好的檔案時會短暫開著它，那段時間換檔、改名會被拒絕存取（os error 5）；隔 `delay` 再試，
+/// 最多 `retries` 次。真的沒有權限或一直被佔用時照樣回錯。會阻塞目前的執行緒。
+pub(crate) fn retry_denied<T>(
+    retries: u32,
+    delay: Duration,
+    mut op: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    for _ in 0..retries {
+        match op() {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => std::thread::sleep(delay),
+            result => return result,
+        }
+    }
+    op()
+}
+
 /// 先寫同資料夾的唯一暫存檔並 `sync_all`，再以 [`replace_write_through`] 取代 `target`；失敗時刪掉暫存檔，
 /// `target` 不變。
 pub(crate) fn write_replace(target: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -429,7 +445,9 @@ pub(crate) fn write_replace_modified(target: &Path, bytes: &[u8], modified: Syst
 
 fn replace_via_temp(target: &Path, bytes: &[u8], modified: Option<SystemTime>) -> io::Result<()> {
     let tmp = with_suffix(target, &format!(".{}{TEMP_SUFFIX}", uuid::Uuid::new_v4().simple()));
-    let result = write_new_at(&tmp, bytes, modified).and_then(|()| replace_write_through(&tmp, target));
+    // 呼叫端可能在 async 執行緒上，只等得起零點幾秒。
+    let replace = || retry_denied(5, Duration::from_millis(50), || replace_write_through(&tmp, target));
+    let result = write_new_at(&tmp, bytes, modified).and_then(|()| replace());
     if result.is_err() {
         // quality-allow: 暫存檔清理是 best-effort，刪不掉只留下唯一名稱的暫存檔，原檔不變
         let _ = fs::remove_file(&tmp);
@@ -489,6 +507,26 @@ pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 別的程式正開著舊檔（防毒掃描）時等它放開，不回報存檔失敗。
+    #[test]
+    fn write_waits_for_a_briefly_open_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("a.json");
+        fs::write(&file, b"old").expect("seed");
+        let open = fs::File::open(&file).expect("open");
+        let scan = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(open);
+        });
+        let other = dir.path().join("b.json");
+        fs::write(&other, b"x").expect("seed");
+        let denied = replace_write_through(&other, &file).expect_err("開著時不能取代");
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        write_json_atomic(&file, &1).expect("write");
+        scan.join().expect("join");
+        assert_eq!(fs::read(&file).expect("read"), b"1");
+    }
 
     #[test]
     fn config_round_trips_through_atomic_write() {

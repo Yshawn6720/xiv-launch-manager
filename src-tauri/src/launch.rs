@@ -47,6 +47,8 @@ pub const GAME_EXITED_EARLY_EVENT: &str = "game-exited-early";
 pub struct LaunchOptions {
     /// 國際服手動 OTP 模式時由使用者輸入。繁中服手動 OTP 在登入確認對話框輸入，不用這個欄位。
     pub otp: Option<String>,
+    /// 本次手動 OTP 登入預取的 Lease 識別碼，不含 Lease 內容。
+    pub lease_id: Option<String>,
     /// 本次輸入的密碼；非空時優先使用，只用於本次登入、不寫入任何地方。
     #[serde(default)]
     pub password: Option<String>,
@@ -155,12 +157,16 @@ fn resolve_password(
         .ok_or(AppError::PasswordRequired)
 }
 
+/// 國際服手動 OTP 從後端收到到送出登入表單最多等幾秒。TOTP 一個時間窗 30 秒，使用者看到的碼可能已快換，
+/// 超過就不送出、請使用者重新輸入（不消耗一次登入）。
+const MANUAL_OTP_MAX_WAIT_SECS: u64 = 20;
+
 /// 帳號的 OTP 從哪來。開始登入前就解析好（金鑰讀不到、國際服手動 OTP 沒填都在這裡回錯），code 等到要用時才以
 /// [`OtpSource::code`] 產生。不 derive `Debug`：含手動 OTP 與 TOTP 金鑰。
 enum OtpSource {
     None,
-    /// 國際服手動 OTP：啟動前由使用者輸入。
-    Typed(String),
+    /// 國際服手動 OTP：啟動前由使用者輸入；`received` 是後端收到的時間（Unix 秒）。
+    Typed { code: String, received: u64 },
     /// 繁中服手動 OTP：在登入確認對話框按「登入」前輸入，跟 reCAPTCHA token 一起交回；使用者在對話框停多久都不會
     /// 拿到過期的 code。
     InDialog,
@@ -173,14 +179,50 @@ impl OtpSource {
         matches!(self, OtpSource::InDialog)
     }
 
-    /// 自動 OTP 以 `unix_seconds` 產生；繁中服手動 OTP 用對話框交回的 `from_dialog`。
+    /// 自動 OTP 以 `unix_seconds` 產生；繁中服手動 OTP 用對話框交回的 `from_dialog`；國際服手動 OTP 在收到後
+    /// [`MANUAL_OTP_MAX_WAIT_SECS`] 內才交出，等更久回 [`AppError::OtpExpired`]（呼叫端此時還沒送出任何帳密）。
     fn code(&self, from_dialog: Option<&str>, unix_seconds: u64) -> AppResult<Option<String>> {
         match self {
             OtpSource::None => Ok(None),
-            OtpSource::Typed(code) => Ok(Some(code.clone())),
+            OtpSource::Typed { code, received } => {
+                let waited = unix_seconds.saturating_sub(*received);
+                if waited > MANUAL_OTP_MAX_WAIT_SECS {
+                    return Err(AppError::OtpExpired { seconds: waited });
+                }
+                Ok(Some(code.clone()))
+            }
             OtpSource::InDialog => from_dialog.map(|c| Some(c.to_string())).ok_or_else(otp_missing),
             OtpSource::Auto(key) => Ok(Some(totp::code_at(key, unix_seconds))),
         }
+    }
+}
+
+struct PrefetchedLease {
+    id: String,
+    account_id: String,
+    at: std::time::Instant,
+    lease: global::Lease,
+}
+
+/// 只保留一份手動 OTP 登入預取。取消或重疊的請求不能讓下一次登入拿到舊判定。
+#[derive(Default)]
+pub struct LeaseCache(std::sync::Mutex<Option<PrefetchedLease>>);
+
+impl LeaseCache {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+    pub fn store(&self, account_id: String, lease: global::Lease, at: std::time::Instant) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(PrefetchedLease { id: id.clone(), account_id, at, lease });
+        id
+    }
+
+    fn take(&self, account_id: &str, id: &str, now: std::time::Instant) -> Option<global::Lease> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_if(|entry| entry.id == id && entry.account_id == account_id)
+            .filter(|entry| now.saturating_duration_since(entry.at) <= Self::MAX_AGE)
+            .map(|entry| entry.lease)
     }
 }
 
@@ -190,13 +232,14 @@ fn otp_missing() -> AppError {
     }
 }
 
-fn resolve_otp(account: &Account, typed: Option<&str>) -> AppResult<OtpSource> {
+fn resolve_otp(account: &Account, typed: Option<&str>, unix_now: u64) -> AppResult<OtpSource> {
     match account.otp {
         OtpMode::None => Ok(OtpSource::None),
         OtpMode::Manual if account.region == Region::Tw => Ok(OtpSource::InDialog),
         OtpMode::Manual => {
             let code = typed.map(str::trim).filter(|c| !c.is_empty());
-            code.map(|c| OtpSource::Typed(c.to_string())).ok_or_else(otp_missing)
+            code.map(|c| OtpSource::Typed { code: c.to_string(), received: unix_now })
+                .ok_or_else(otp_missing)
         }
         OtpMode::Auto => {
             let secret = secrets::load(&account.id, SecretKind::OtpSecret)?.ok_or_else(|| {
@@ -343,6 +386,7 @@ pub async fn launch_account(
     pending: &PendingUpdates,
     act_targets: &ActTargets,
     prepared_cache: &PreparedCache,
+    lease_cache: &LeaseCache,
     character_usage: &UsageWatch,
     account_id: &str,
     options: LaunchOptions,
@@ -361,7 +405,7 @@ pub async fn launch_account(
                 return Err(AppError::ProfileRegionMismatch);
             }
             // 即使已確認共用，佔用紀錄讀不到也不能放行。
-            let in_use = dalamud::profile_in_use(paths, &profile.id)?;
+            let in_use = dalamud::profile_in_use(paths, &profile)?;
             if !profile.share_confirmed && in_use {
                 return Err(AppError::ProfileInUse {
                     profile: profile.name.clone(),
@@ -375,7 +419,7 @@ pub async fn launch_account(
     let password = resolve_password(options.password.as_deref(), || {
         secrets::load(&account.id, SecretKind::Password)
     })?;
-    let otp = resolve_otp(&account, options.otp.as_deref())?;
+    let otp = resolve_otp(&account, options.otp.as_deref(), totp::now())?;
 
     if region == Region::Global {
         emit_stage(app, account_id, "檢查國際服伺服器狀態");
@@ -393,7 +437,14 @@ pub async fn launch_account(
             // Referer 直接用 XL 的 fallback frontier（protocols §1.4）。
             let lease = if profile.is_some() {
                 emit_stage(app, account_id, "取得衛月 Lease");
-                Some(global::fetch_lease().await)
+                let prefetched = match (&otp, options.lease_id.as_deref()) {
+                    (OtpSource::Typed { .. }, Some(id)) => lease_cache.take(account_id, id, std::time::Instant::now()),
+                    _ => None,
+                };
+                Some(match prefetched {
+                    Some(lease) => Ok(lease),
+                    None => global::fetch_lease().await,
+                })
             } else {
                 None
             };
@@ -408,7 +459,7 @@ pub async fn launch_account(
             };
             let get_code = (!matches!(&otp, OtpSource::None)).then_some(|| otp.code(None, totp::now()));
             let checked = global::login(login_lease, &install, &account.username, &password, get_code).await?;
-            let session = update::require_up_to_date(pending, region, &install, checked)?;
+            let session = update::require_up_to_date(paths, pending, region, &install, checked)?;
             // 衛月 Lease 判定放在版本檢查之後：goatcorp 停用衛月或取不到 Lease 時仍要能走到遊戲更新
             // （驗收「綁 profile＋舊遊戲時能走到更新」）。取不到 Lease 同樣不注入（fail closed）。
             match &lease {
@@ -448,7 +499,7 @@ pub async fn launch_account(
         Region::Tw => {
             emit_stage(app, account_id, &format!("檢查{region}遊戲版本"));
             let checked = tw::login::check_version(&install).await?;
-            update::require_up_to_date(pending, region, &install, checked)?;
+            update::require_up_to_date(paths, pending, region, &install, checked)?;
             let check = options.version_check;
             prepared = prepare_profile(app, paths, prepared_cache, account_id, profile.as_ref(), &install, check, cancel)
                 .await?;
@@ -466,7 +517,7 @@ pub async fn launch_account(
             // 登入流程（launcherLogin → 版本檢查 → launcherSession）跑完才關對話框，同 TC；期間頁面顯示「登入中…」。
             drop(dialog);
             let checked = checked?;
-            let session = update::require_up_to_date(pending, region, &install, checked)?;
+            let session = update::require_up_to_date(paths, pending, region, &install, checked)?;
             (tw::launch_args(&session, &extra_args), game_exe, None, None, Some(session.play_time))
         }
     };
@@ -492,7 +543,7 @@ pub async fn launch_account(
                 plugins: options.plugins,
             };
             dalamud::launch_with_dalamud(&request).await.map(|process| {
-                let warning = dalamud::mark_running_or_warn(paths, &p.id, &process);
+                let warning = dalamud::mark_running_or_warn(paths, p, &process);
                 (process, Some(prepared.version), warning)
             })
         }
@@ -577,7 +628,21 @@ pub async fn prepare_dalamud(
             },
         ); // 進度事件只影響畫面
     };
-    dalamud::prepare(paths, channel, install, check, &report, cancel).await
+    let prepared = dalamud::prepare(paths, channel, install, check, &report, cancel).await?;
+    // 清舊版不影響這次的結果：做不了就留到下次。
+    match dalamud::retire_old_versions(paths, &prepared) {
+        Ok(retired) if retired.is_empty() => {}
+        // 可能有上 GB，在背景刪，登入不等它；沒刪完的下次準備時再清。
+        Ok(retired) => drop(tokio::task::spawn_blocking(move || {
+            for dir in retired {
+                if let Err(e) = std::fs::remove_dir_all(&dir) {
+                    eprintln!("刪除舊版 Dalamud 檔案失敗，下次再清：{e}");
+                }
+            }
+        })),
+        Err(e) => eprintln!("這次不清舊版 Dalamud：{e}"),
+    }
+    Ok(prepared)
 }
 
 /// 帳號綁了衛月 profile 時才準備衛月；登入前剛準備好的結果可沿用就不再準備（`PreparedCache::reuse_or_prepare`）。
@@ -705,11 +770,59 @@ mod tests {
             extra_args: String::new(),
             act_follow: true,
         };
-        let source = resolve_otp(&account, Some("111111")).expect("source");
+        let source = resolve_otp(&account, Some("111111"), 0).expect("source");
         assert!(source.in_dialog());
         let dialog = async { Ok::<&str, AppError>("222222") };
         let (_, code) = token_then_otp(&source, dialog, |typed: &&str| Some(*typed), || 0).await.expect("otp");
         assert_eq!(code.as_deref(), Some("222222"));
+    }
+
+    /// 國際服手動 OTP：收到後在 [`MANUAL_OTP_MAX_WAIT_SECS`] 內送出照用（含剛好等滿）；等更久（閘道、boot、Lease）
+    /// 就不送出，回「可能已過期」請使用者重新輸入。
+    #[test]
+    fn typed_global_otp_is_not_sent_after_waiting_too_long() {
+        let account = Account {
+            id: "g1".into(),
+            name: "國際服".into(),
+            region: Region::Global,
+            username: "user@example.com".into(),
+            otp: OtpMode::Manual,
+            profile_id: None,
+            language: Default::default(),
+            remember_password: false,
+            extra_args: String::new(),
+            act_follow: true,
+        };
+        let received = 1_000_000;
+        let source = resolve_otp(&account, Some(" 123456 "), received).expect("source");
+        assert_eq!(source.code(None, received).expect("fresh").as_deref(), Some("123456"));
+        let limit = received + MANUAL_OTP_MAX_WAIT_SECS;
+        assert_eq!(source.code(None, limit).expect("just in time").as_deref(), Some("123456"));
+        let late = source.code(None, limit + 1);
+        assert!(
+            matches!(&late, Err(AppError::OtpExpired { seconds }) if *seconds == MANUAL_OTP_MAX_WAIT_SECS + 1),
+            "{:?}",
+            late.as_ref().map(|_| "code")
+        );
+        assert!(late.expect_err("expired").to_string().starts_with("OTP 可能已過期："));
+        // 沒填碼仍在開始登入前就回錯。
+        assert!(resolve_otp(&account, Some("  "), received).is_err());
+    }
+
+    #[test]
+    fn prefetched_lease_is_single_use() {
+        let cache = LeaseCache::default();
+        let t0 = Instant::now();
+        let lease = |flags| global::Lease { frontier_url: "https://example.invalid/{0}/{1}".into(), flags };
+        let cancelled = cache.store("a".into(), lease(0), t0);
+        let id = cache.store("a".into(), lease(1), t0);
+        assert!(cache.take("a", &cancelled, t0).is_none());
+        assert!(cache.take("b", &id, t0).is_none());
+        let limit = t0 + LeaseCache::MAX_AGE;
+        assert!(cache.take("a", &id, limit).expect("prefetched").dalamud_disabled());
+        assert!(cache.take("a", &id, limit).is_none(), "不可跨次登入沿用");
+        let expired = cache.store("a".into(), lease(0), t0);
+        assert!(cache.take("a", &expired, limit + Duration::from_secs(1)).is_none());
     }
 
     #[test]
@@ -794,6 +907,17 @@ mod tests {
         (child, game)
     }
 
+    fn managed_profile(id: &str) -> Profile {
+        Profile {
+            id: id.into(),
+            name: id.into(),
+            channel: DalamudChannel::Goatcorp,
+            injection_delay_ms: 0,
+            data_dir: None,
+            share_confirmed: false,
+        }
+    }
+
     fn profile_records(paths: &AppPaths) -> std::collections::BTreeMap<String, Vec<GameProcess>> {
         serde_json::from_slice(&std::fs::read(paths.profiles_running_file()).expect("profiles_running.json"))
             .expect("parse")
@@ -808,8 +932,8 @@ mod tests {
             .expect("identity")
             .expect("current process is alive");
         let (mut child, game) = stand_in_game();
-        dalamud::mark_running(&paths, "p1", &game).expect("mark profile");
-        dalamud::mark_running(&paths, "p2", &me).expect("mark other profile");
+        dalamud::mark_running(&paths, &managed_profile("p1"), &game).expect("mark profile");
+        dalamud::mark_running(&paths, &managed_profile("p2"), &me).expect("mark other profile");
         dalamud::mark_account_running(&paths, "a1", &game).expect("mark account");
         dalamud::mark_account_running(&paths, "a2", &me).expect("mark other account");
 
@@ -833,7 +957,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = AppPaths::new(dir.path().to_path_buf());
         let (mut child, game) = stand_in_game();
-        dalamud::mark_running(&paths, "p1", &game).expect("mark profile");
+        dalamud::mark_running(&paths, &managed_profile("p1"), &game).expect("mark profile");
         dalamud::mark_account_running(&paths, "a1", &game).expect("mark account");
 
         // 5 秒的時間窗以「已撐過」的結果代替（時間窗本身見 runner 的測試）。

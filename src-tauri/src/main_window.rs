@@ -11,10 +11,11 @@ use std::thread;
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WebviewWindow, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WindowEvent};
 
 use crate::dalamud::{self, GameProcess};
 use crate::error::AppResult;
+use crate::patch::update::is_applying;
 use crate::store::{self, AfterLaunch, AppPaths, Theme};
 
 /// tauri.conf.json 的主視窗 label。
@@ -22,6 +23,8 @@ const MAIN_LABEL: &str = "main";
 const TRAY_ID: &str = "main";
 const MENU_SHOW: &str = "tray-show";
 const MENU_QUIT: &str = "tray-quit";
+/// 使用者要關主視窗、但正在套用遊戲更新（前端 `src/api.ts` `CLOSE_BLOCKED_EVENT`）。
+const CLOSE_BLOCKED_EVENT: &str = "close-blocked";
 
 /// 套到 Tauri 視窗的主題；跟隨系統為 `None`。
 pub fn window_theme(theme: Theme) -> Option<tauri::Theme> {
@@ -65,7 +68,8 @@ impl MainWindow {
         self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// 程式啟動時（setup）：套用已存的主題；主視窗取得焦點（使用者自己叫回視窗）時結束這次收起。
+    /// 程式啟動時（setup）：套用已存的主題；主視窗取得焦點（使用者自己叫回視窗）時結束這次收起；正在套用遊戲更新時
+    /// 不讓主視窗關閉。
     pub fn setup(&self, app: &AppHandle) {
         match store::load_config(&self.0.paths) {
             Ok(config) => {
@@ -81,10 +85,16 @@ impl MainWindow {
         };
         let this = self.clone();
         let handle = app.clone();
-        window.on_window_event(move |event| {
-            if let WindowEvent::Focused(true) = event {
-                this.returned(&handle);
+        window.on_window_event(move |event| match event {
+            WindowEvent::Focused(true) => this.returned(&handle),
+            // 套用到一半關掉會留下半更新的遊戲檔；套用不久，做完再關。
+            WindowEvent::CloseRequested { api, .. } if is_applying() => {
+                api.prevent_close();
+                if let Err(e) = handle.emit(CLOSE_BLOCKED_EVENT, ()) {
+                    log_error("無法通知畫面目前不能關閉", &e);
+                }
             }
+            _ => {}
         });
     }
 

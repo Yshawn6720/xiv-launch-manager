@@ -3,13 +3,14 @@ import { listen } from "@tauri-apps/api/event";
 import {
   api,
   installProgressId,
+  CLOSE_BLOCKED_EVENT,
   GAME_EXITED_EARLY_EVENT,
   PROGRESS_EVENT,
   type GameExitedEarlyPayload,
   type ProgressPayload,
 } from "./api";
 import { setActData } from "./act";
-import { applyTheme, config, errorText, runsActive, say, setConfig, setDetected } from "./app";
+import { applyTheme, config, errorText, h, runsActive, say, setConfig, setDetected } from "./app";
 import { backgroundUpdateCheck, paintAppUpdate, UPDATE_CHECK_TICK_MS, versionButton } from "./app-update";
 import { renderCharacters, setCharacters } from "./characters";
 import { installing, installProgress } from "./dalamud";
@@ -20,6 +21,7 @@ import {
   focusLoginStart,
   paintLaunchProgress,
   refreshServerStatus,
+  refreshStaleServerStatus,
   remember,
   renderLogin,
   showsLoginFailure,
@@ -33,6 +35,16 @@ import { renderSettings } from "./settings";
 // ---------- 主流程 ----------
 
 export let currentTab = "login";
+
+const stateWarnings = document.getElementById("state-warnings");
+
+/** 輔助狀態讀不到時的常駐說明（各分頁上方）；內容沒變就不動 DOM，讀屏器不重唸。 */
+function paintStateWarnings(warnings: readonly string[]): void {
+  if (!stateWarnings || stateWarnings.dataset.text === warnings.join("\n")) return;
+  stateWarnings.dataset.text = warnings.join("\n");
+  stateWarnings.replaceChildren(...warnings.map((w) => h("p", {}, w)));
+  stateWarnings.hidden = warnings.length === 0;
+}
 
 export async function render(): Promise<void> {
   // 與設定並行偵測舊資料、讀更新狀態、ACT 設定與 ACT 連動狀態（已下載的 Dalamud 隨設定一起回傳）；失敗只顯示訊息，不擋其他繪製。
@@ -89,6 +101,7 @@ export async function render(): Promise<void> {
     return;
   }
   applyTheme(config.ui.theme);
+  paintStateWarnings(config.warnings);
   setDetected(await detecting);
   setPatchState(await patching);
   const act = await acting;
@@ -153,6 +166,10 @@ void listen<GameExitedEarlyPayload>(GAME_EXITED_EARLY_EVENT, (event) => {
   renderLogin();
 });
 
+void listen(CLOSE_BLOCKED_EVENT, () => {
+  say("正在套用遊戲更新，現在關閉會弄壞遊戲檔；請等套用完成再關", "error");
+});
+
 void render().then(() => {
   focusLoginStart();
   // 啟動後查一次台服遊戲更新（已設定台服遊戲路徑時）；查到的更新只顯示，不自動下載。
@@ -179,3 +196,7 @@ window.setInterval(backgroundUpdateCheck, UPDATE_CHECK_TICK_MS);
 window.addEventListener("focus", backgroundUpdateCheck);
 window.setInterval(refreshExtensionUpdates, UPDATE_CHECK_TICK_MS);
 window.addEventListener("focus", refreshExtensionUpdates);
+// 維修中掛著本程式等開機：切回視窗就看得到目前的狀態。
+window.addEventListener("focus", () => {
+  if (currentTab === "login") refreshStaleServerStatus();
+});

@@ -77,6 +77,8 @@ export interface ConfigView {
   accountsRunning: string[];
   ui: UiSettings;
   externalPack: ExternalPack;
+  /** 輔助狀態（佔用紀錄、已下載的 Dalamud、帳號執行紀錄）讀不到時的說明；該項以空值顯示，其他欄位照常。 */
+  warnings: string[];
 }
 
 /**
@@ -160,7 +162,8 @@ export interface RegionCharacters {
   characters: CharacterView[];
 }
 
-export type CharacterList = Record<Region, RegionCharacters>;
+/** 兩服角色；`warning` 是使用標記讀不到時的說明（角色與備份照常列出）。 */
+export type CharacterList = Record<Region, RegionCharacters> & { warning: string | null };
 
 /** 一個角色的識別（Rust `CharacterKey`）。 */
 export interface CharacterKey {
@@ -396,10 +399,19 @@ export const PROGRESS_EVENT = "launch-progress";
  */
 export const GAME_EXITED_EARLY_EVENT = "game-exited-early";
 
+/** 正在套用遊戲更新，這次關閉視窗被擋下（Rust `main_window::CLOSE_BLOCKED_EVENT`）。 */
+export const CLOSE_BLOCKED_EVENT = "close-blocked";
+
 export interface GameExitedEarlyPayload {
   accountId: string;
   pid: number;
   message: string;
+}
+
+/** `install_dalamud` 的結果；downloaded＝false 表示本來就是最新，沒有下載任何東西。 */
+export interface InstalledDalamud {
+  version: string;
+  downloaded: boolean;
 }
 
 /** `install_dalamud` 的進度事件 accountId。 */
@@ -419,6 +431,12 @@ export const DALAMUD_GAME_VERSION_MISMATCH_PREFIX = "Dalamud 目前只支援遊�
  * 登入失敗訊息以此結尾＝需要更新，前端接著自動開始遊戲更新。與 Rust 訊息同步。
  */
 export const UPDATE_REQUIRED_SUFFIX = "，請先執行遊戲更新";
+
+/**
+ * 國際服手動 OTP 從輸入到送出等太久、後端沒有送出（`AppError::OtpExpired`）時錯誤訊息的開頭；前端請使用者輸入新的
+ * OTP 再登入一次。與 Rust 訊息同步。
+ */
+export const OTP_EXPIRED_PREFIX = "OTP 可能已過期：";
 
 /** `install_app_update` 的進度（Rust `UpdateProgress`）：下載中，或已通過驗簽、正在安裝（安裝版啟動安裝程式，免安裝版替換 exe 並啟動新版）。 */
 export type UpdateProgress = { kind: "download"; done: number; total: number | null } | { kind: "install" };
@@ -540,7 +558,9 @@ export const api = {
     invoke<void>("remove_installed_dalamud", { source, version }),
   /** global 忽略 version（一律最新版）；tw 必填。回傳安裝好的版本。 */
   installDalamud: (region: Region, version: YanmucorpVersion | null, versionCheck: GameVersionCheck) =>
-    invoke<string>("install_dalamud", { region, version, versionCheck }),
+    invoke<InstalledDalamud>("install_dalamud", { region, version, versionCheck }),
+  /** 國際服手動 OTP 帶 Dalamud 登入前先取 Lease（可與 installDalamud 並行），輸入 OTP 後的登入不必再等它。 */
+  prefetchGlobalLease: (accountId: string) => invoke<string>("prefetch_global_lease", { accountId }),
   /** 取消進行中的下載（Dalamud、程式更新、遊戲更新的下載／核對）、完整性檢查或設定檔複製；被取消的流程以 CANCELLED_MESSAGE 失敗。沒有進行中的工作時為 no-op。 */
   cancelDalamudDownload: () => invoke<void>("cancel_dalamud_download"),
   /** 檢查程式更新要帶的 updater target：免安裝版 `windows-x86_64-portable`，安裝版 null（plugin 預設）。 */
@@ -567,10 +587,11 @@ export const api = {
     withoutDalamud: boolean,
     plugins: PluginLoad,
     versionCheck: GameVersionCheck,
+    leaseId?: string,
   ) =>
     invoke<LaunchOutcome>("launch_account", {
       accountId,
-      options: { otp, password, withoutDalamud, plugins, versionCheck },
+      options: { otp, password, withoutDalamud, plugins, versionCheck, leaseId },
     }),
   /** 預覽目前的 OTP：secret 非空白就用它（不儲存），否則用帳號已存的 OTP 金鑰。 */
   previewOtp: (accountId: string | null, secret: string | null) =>

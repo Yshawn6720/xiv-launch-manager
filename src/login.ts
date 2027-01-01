@@ -61,8 +61,15 @@ import { currentTab, render } from "./main";
 import { newsGroup, paintNews } from "./news";
 import { paintProgress, progressState, type ProgressState, progressView, type ProgressView } from "./progress";
 import { noteLaunch } from "./running-status";
-import { canContinueAfterDalamudPrepareError, clearEarlyExits, takeEarlyExit } from "./running-sync";
-import { confirmTwDalamud, TW_DALAMUD_UNCONFIRMED_PREFIX } from "./tw-dalamud-confirmation";
+import {
+  canContinueAfterDalamudPrepareError,
+  clearEarlyExits,
+  gameAheadOfDalamud,
+  prefilledOtp,
+  shouldReaskOtp,
+  takeEarlyExit,
+} from "./running-sync";
+import { confirmGameAhead, confirmTwDalamud, TW_DALAMUD_UNCONFIRMED_PREFIX } from "./tw-dalamud-confirmation";
 import { moreMenu } from "./widgets";
 
 // ---------- 登入 ----------
@@ -102,6 +109,9 @@ const playTimes = new Map<string, { text: string; at: Date }>();
 /** 兩服伺服器狀態；null＝本次程式執行尚未取得。 */
 const serverStatus: Record<Region, ServerState | null> = { global: null, tw: null };
 let statusSeq = 0;
+/** 上次查伺服器狀態的時間（Date.now()）；切回視窗時超過這個間隔才再查。 */
+let statusAt = 0;
+const STATUS_STALE_MS = 60 * 1000;
 /** 帳號清單裡各區服的狀態列（line）與狀態文字（state），以及登入表單的國際服維修提示；狀態非同步回來後就地更新。 */
 const serverLines = new Map<Region, { line: HTMLElement; state: HTMLElement }>();
 let maintenanceNote: HTMLElement | null = null;
@@ -129,12 +139,18 @@ function paintServerStatus(): void {
 export function refreshServerStatus(): void {
   if (!REGIONS.some(wantsServerStatus)) return;
   const seq = ++statusSeq;
+  statusAt = Date.now();
   void api.getServerStatus().catch(() => UNKNOWN_STATUS).then((s) => {
     if (seq !== statusSeq) return;
     serverStatus.global = s.global;
     serverStatus.tw = s.tw;
     paintServerStatus();
   });
+}
+
+/** 切回視窗時用：剛查過就不再查。 */
+export function refreshStaleServerStatus(): void {
+  if (Date.now() - statusAt >= STATUS_STALE_MS) refreshServerStatus();
 }
 
 const LANGUAGE_TEXT: Record<GlobalLanguage, string> = { japanese: "日文", english: "英文", german: "德文", french: "法文" };
@@ -574,7 +590,7 @@ export function renderLogin(): void {
     regionBadge.className = `badge ${a.region}`;
     regionBadge.textContent = regionLabel(a.region);
     if (!editing) {
-      identity.append(h("span", { class: "login-account-meta" }, [a.username, bound?.name, a.region === "global" ? LANGUAGE_TEXT[a.language] : null].filter(Boolean).join(" · ")));
+      identity.append(h("span", { class: "login-account-meta" }, [a.username, bound?.name, a.region === "global" ? LANGUAGE_TEXT[a.language] : null, bound && launchMode !== "normal" ? `本次：${DALAMUD_MODE_TEXT[launchMode]}` : null].filter(Boolean).join(" · ")));
       renderSignIn(a, d, bound, head, error);
       return;
     }
@@ -821,6 +837,8 @@ export function renderLogin(): void {
   const dalamudMode = h("select", { id: "login-dalamud-mode" }, ...modeOptions);
   dalamudMode.addEventListener("change", () => {
     d.dalamudMode = dalamudMode.value as DalamudMode;
+    // 只影響下一次登入、不需要「儲存」：按「返回登入」也算數。
+    launchMode = d.dalamudMode;
     paintAdvanced();
   });
   // 設定檔、語言、設定檔資訊與本次載入方式都收在「進階」（首頁不直接顯示第三方載入選項）；
@@ -1128,7 +1146,7 @@ function renderSignIn(a: AccountView, d: LoginDraft, bound: Profile | undefined,
     }
     if (launching || runsActive > 0 || config.accountsRunning.includes(a.id)) return;
     const typedPassword = password?.value ?? null;
-    const typedOtp = otp && !prepare ? otp.value.trim() : null;
+    const typedOtp = prefilledOtp(otp ? otp.value : null, prepare === true);
     if (typedPassword === "" || (typedOtp !== null && !OTP_FORMAT.test(typedOtp))) {
       loginError = typedPassword === "" ? { field: "password", text: "請輸入密碼" } : { field: "otp", text: OTP_ERROR };
       lastResults.delete(a.id);
@@ -1144,6 +1162,8 @@ function renderSignIn(a: AccountView, d: LoginDraft, bound: Profile | undefined,
     loginError = null;
     lastResults.delete(a.id);
     document.getElementById(`account-error-${a.id}`)?.remove();
+    // 上次的失敗原因不留在這次的進度旁邊，否則看起來像又失敗了。
+    form.querySelector(".login-error-box")?.remove();
     d.password = "";
     d.otp = "";
     if (password) {
@@ -1203,6 +1223,10 @@ function renderSignIn(a: AccountView, d: LoginDraft, bound: Profile | undefined,
 }
 
 function readableLoginError(raw: string): string {
+  if (raw.startsWith("安裝失敗（下載 ")) {
+    const resumes = raw.startsWith("安裝失敗（下載 Dalamud 資源");
+    return `${raw}。請確認網路後再按一次「登入」${resumes ? "，會接著下載剩下的" : ""}。`;
+  }
   const network = /^網路錯誤（(.+?)）：/.exec(raw);
   if (!network) return raw;
   const context = network[1] === "國際服 boot 版本檢查" ? "國際服啟動器版本檢查" : network[1];
@@ -1223,8 +1247,11 @@ function startSignIn(
   const { id, region } = a;
   const label = accountLabel(a);
   const plugins: PluginLoad = mode === "noThirdParty" ? "noThirdParty" : mode === "noPlugin" ? "none" : "all";
-  const versionCheck: GameVersionCheck = mode === "force" ? "skip" : "enforce";
-  const attempt = { accountId: id, region, detached: false };
+  let versionCheck: GameVersionCheck = mode === "force" ? "skip" : "enforce";
+  let plain = mode === "off";
+  /** 正在準備 Dalamud（檢查版本、下載）：整段都能取消。 */
+  let preparing = false;
+  const attempt = { accountId: id, region, detached: false, cancellable: () => preparing };
   let needsUpdate = false;
   let completion: Promise<RunResult> | undefined;
 
@@ -1233,7 +1260,7 @@ function startSignIn(
     return null;
   };
   const paintStage = (text: string): void => {
-    launchProgress = { text, done: 0, total: null, cancellable: false };
+    launchProgress = { text, done: 0, total: null, cancellable: preparing };
     if (loginProgress) paintProgress(loginProgress, launchProgress);
   };
   const launch = async (release: () => void): Promise<RunResult> => {
@@ -1243,6 +1270,19 @@ function startSignIn(
     };
     localStorage.setItem(LAST_ACCOUNT_KEY, id);
     try {
+      // 維修中登入一定被擋：先擋下來，不讓使用者等完下載才知道。上次查到開放就不再等一次查詢，後端登入前還會查。
+      if (region === "global" && serverStatus.global !== "open") {
+        paintStage("檢查國際服狀態…");
+        const status = await api.getServerStatus().catch(() => UNKNOWN_STATUS);
+        serverStatus.global = status.global;
+        paintServerStatus();
+        if (status.global === "maintenance") return failed("國際服 伺服器維修中，請稍後再試");
+      }
+      let leaseId: string | undefined;
+      const prefetch = () => api.prefetchGlobalLease(id).catch(() => {
+        console.warn("預取衛月 Lease 失敗，登入時將重新取得");
+        return undefined;
+      });
       if (bound) {
         const fresh = await api.getConfig();
         const profile = fresh.profiles.find((p) => p.id === bound.id);
@@ -1257,10 +1297,44 @@ function startSignIn(
         }
         // 台服後端先查遊戲更新，再準備 Dalamud，且兩步都在登入認證前。
         if (profile && region === "global") {
+          // 手動 OTP：準備 Dalamud 的同時先取 Lease（可能要半分鐘），輸入 OTP 後的登入不必再等它。取不到不擋，
+          // 登入時後端會再取一次（protocols §1.4）。
+          const leasing = a.otp === "manual" ? prefetch() : undefined;
+          const prepareDalamud = async (): Promise<void> => {
+            preparing = true;
+            paintStage("檢查 Dalamud 版本…");
+            try {
+              await api.installDalamud(channelRegion(profile.channel), channelVersion(profile.channel), versionCheck);
+            } finally {
+              preparing = false;
+            }
+          };
           try {
-            await api.installDalamud(channelRegion(profile.channel), channelVersion(profile.channel), versionCheck);
+            await prepareDalamud();
           } catch (e) {
-            if (!canContinueAfterDalamudPrepareError(region, errorText(e))) throw e;
+            const message = errorText(e);
+            if (!canContinueAfterDalamudPrepareError(region, message)) throw e;
+            const ahead = gameAheadOfDalamud(region, message);
+            const choice = ahead && (await confirmGameAhead(ahead));
+            if (choice === "cancel") return cancelled();
+            if (choice === "plain") plain = true;
+            if (choice === "load") {
+              versionCheck = "skip";
+              await prepareDalamud();
+            }
+          }
+          if (leasing && !plain) {
+            paintStage("確認 Dalamud 是否可用…");
+            // 網路不順時可能等到半分鐘：這段也能取消（取到的 Lease 沒用到就留給後端過期）。
+            let abort = (): void => undefined;
+            const aborted = new Promise<"aborted">((resolve) => { abort = () => resolve("aborted"); });
+            cancel.addEventListener("click", abort, { once: true });
+            cancel.hidden = false;
+            const lease = await Promise.race([leasing, aborted]);
+            cancel.removeEventListener("click", abort);
+            cancel.hidden = true;
+            if (lease === "aborted") return cancelled();
+            leaseId = lease;
           }
         }
       }
@@ -1269,21 +1343,43 @@ function startSignIn(
         code = await askOtp();
         if (code === null) return cancelled();
       }
-      paintStage("正在登入遊戲…");
-      cancel.textContent = "停止等待";
-      cancel.hidden = false;
-      cancel.addEventListener("click", () => {
+      const stopWaiting = (): void => {
         attempt.detached = true;
         cancel.hidden = true;
         release();
-      }, { once: true });
+      };
+      const offerStopWaiting = (): void => {
+        cancel.textContent = "停止等待";
+        cancel.hidden = false;
+        cancel.addEventListener("click", stopWaiting, { once: true });
+      };
+      paintStage("正在登入遊戲…");
+      offerStopWaiting();
       clearEarlyExits();
       const launchAccount = async () => {
         try {
-          return await api.launchAccount(id, code, password, mode === "off", plugins, versionCheck);
+          return await api.launchAccount(id, code, password, plain, plugins, versionCheck, leaseId);
         } catch (e) {
           const raw = errorText(e);
-          if (region !== "tw" || mode === "off" || versionCheck !== "enforce" ||
+          // 國際服手動 OTP 在後端等太久、沒有送出：請使用者輸入新的碼再登入一次（不消耗登入次數）。
+          if (shouldReaskOtp(region, a.otp, raw)) {
+            if (attempt.detached) return null;
+            if (bound && !plain) {
+              paintStage("重新取得衛月 Lease…");
+              leaseId = await prefetch();
+              if (attempt.detached) return null;
+            }
+            cancel.removeEventListener("click", stopWaiting);
+            cancel.textContent = "取消";
+            say(raw, "error");
+            code = await askOtp();
+            if (code === null) return null;
+            say("");
+            paintStage("正在登入遊戲…");
+            offerStopWaiting();
+            return api.launchAccount(id, code, password, plain, plugins, versionCheck, leaseId);
+          }
+          if (region !== "tw" || plain || versionCheck !== "enforce" ||
               !raw.startsWith(TW_DALAMUD_UNCONFIRMED_PREFIX)) throw e;
           if (attempt.detached) return null;
           const choice = await confirmTwDalamud(raw.slice(TW_DALAMUD_UNCONFIRMED_PREFIX.length));
@@ -1303,11 +1399,16 @@ function startSignIn(
       if (exited !== undefined) return failed(exited);
       if (r.packStale) stalePackTried = true;
       remember(id, `已啟動${loaded}`, true);
+      // 「本次載入方式」只管這一次。
+      if (selection === id) {
+        launchMode = "normal";
+        if (draft) draft.dalamudMode = "normal";
+      }
       const started = `已啟動 ${label}（pid ${r.pid}）${loaded}`;
       const notes = [r.actWarning, r.actTargetWarning, r.packWarning, r.profileUsageWarning].filter((w): w is string => w !== null);
       const text = [started, ...notes].join("；");
       noteLaunch({ accountId: id, pid: r.pid, label, text });
-      return { text, kind: notes.length ? "" : "ok" };
+      return { text, kind: notes.length ? "" : "ok", sticky: notes.length > 0 };
     } catch (e) {
       const raw = errorText(e);
       if (raw === CANCELLED_MESSAGE) return cancelled();
@@ -1344,7 +1445,7 @@ function startSignIn(
     }
     const result = await completion;
     if (runsActive > 0) return; // 進行中的動作結束時會重繪。
-    if (result && typeof result !== "string") say(result.text, result.kind);
+    if (result && typeof result !== "string") say(result.text, result.kind, result.sticky);
     await render();
   });
 }
@@ -1407,7 +1508,7 @@ export function focusLoginStart(): void {
  * 進行中的登入：登入面板承接 accountId 為帳號 id 或該區服 install:<region> 的進度事件。
  * run() 期間按鈕全鎖，同時至多一筆。進度狀態放這裡而非 DOM，因為 render() 會重建面板。
  */
-export let launching: { accountId: string; region: Region; detached: boolean } | null = null;
+export let launching: { accountId: string; region: Region; detached: boolean; cancellable: () => boolean } | null = null;
 let launchProgress: ProgressState | null = null;
 /** renderLogin() 時重建：登入面板內的進度元素。 */
 let loginProgress: ProgressView | null = null;
@@ -1419,6 +1520,7 @@ export function paintLaunchProgress(p: ProgressPayload): boolean {
   }
   if (launching.detached) return true;
   launchProgress = progressState(p.stage === "檢查國際服 boot 版本" ? { ...p, stage: "檢查國際服啟動器版本" } : p);
+  if (launching.cancellable()) launchProgress.cancellable = true;
   if (loginProgress) paintProgress(loginProgress, launchProgress);
   return true;
 }

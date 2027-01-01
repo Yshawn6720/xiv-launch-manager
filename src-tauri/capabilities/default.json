@@ -32,6 +32,7 @@
     "allow-list-installed-dalamud",
     "allow-remove-installed-dalamud",
     "allow-install-dalamud",
+    "allow-prefetch-global-lease",
     "allow-cancel-dalamud-download",
     "allow-app-update-target",
     "allow-install-app-update",

@@ -136,6 +136,9 @@ pub async fn download_and_install(
     }
 }
 
+/// 查 latest.json 的逾時（前端背景檢查也是 15 秒）；下載走自己的 client，不受影響。
+const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// 以該發布形式的 target 查 latest.json；沒有比目前新的版本時回 `NotFound`。
 async fn check_latest(app: &AppHandle, flavor: Flavor) -> AppResult<Update> {
     let mut builder = app.updater_builder();
@@ -143,6 +146,7 @@ async fn check_latest(app: &AppHandle, flavor: Flavor) -> AppResult<Update> {
         builder = builder.target(target);
     }
     builder
+        .timeout(CHECK_TIMEOUT)
         .build()
         .map_err(|e| updater_error("檢查更新", e))?
         .check()
@@ -172,7 +176,7 @@ async fn run_installer(
     progress: Channel<UpdateProgress>,
     cancel: &CancelToken,
 ) -> AppResult<()> {
-    let update = check_latest(app, Flavor::Installed).await?;
+    let update = cancel.race(check_latest(app, Flavor::Installed)).await?;
     let config = updater_config(app)?;
 
     let staging = Staging::create(paths, "app-update")?;
@@ -212,7 +216,7 @@ async fn replace_portable(
     progress: Channel<UpdateProgress>,
     cancel: &CancelToken,
 ) -> AppResult<()> {
-    let update = check_latest(app, Flavor::Portable).await?;
+    let update = cancel.race(check_latest(app, Flavor::Portable)).await?;
     let config = updater_config(app)?;
     let exe = std::env::current_exe().map_err(|e| portable_error(format!("找不到目前的執行檔：{e}")))?;
     let files = SwapPaths::beside(&exe);

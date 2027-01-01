@@ -80,12 +80,18 @@ pub enum AppError {
         required: u64,
         available: u64,
     },
+    /// 要經提權 helper 套用，但設定的國際服路徑不是登錄檔記錄的安裝：helper 一定會拒絕，下載前就先停。
+    #[error("「設定」的國際服遊戲路徑和 Windows 記錄的安裝位置不同，本程式不能更新這個位置的遊戲；請檢查路徑，或改用國際服官方啟動器更新")]
+    GamePathUnregistered,
     /// 套用在寫入前中止（含 UAC 被拒）：已完成的 patch 保留，失敗與未開始的不推進，不留 dirty 標記。
-    #[error("遊戲更新已中止（{reason}），請重新檢查更新後再試")]
+    #[error("遊戲更新沒有完成（{reason}），沒有弄壞遊戲檔；請再試一次")]
     UpdateAborted { reason: String },
     /// 套用可能已寫入遊戲目錄後失敗：保留 dirty 標記，提示官方修復。
     #[error("{region} 遊戲更新失敗（{reason}），遊戲檔可能不完整；請用 {region} 官方啟動器修復，修復後在本程式確認清除更新標記。修復並在本程式確認之前，不要搬動或改名這個遊戲資料夾。")]
     UpdateBroken { region: Region, reason: String },
+    /// 待套用的清單是在安裝改變前取得的（路徑、版本檔與當時送出的不同或讀不到）：沒有套用、已清掉，要重新取得。
+    #[error("{region} 的待套用更新清單已過期：{reason}。未更動遊戲檔；{}", stale_list_hint(.region))]
+    PatchListStale { region: Region, reason: String },
 
     #[error("尚未設定 {region} 遊戲路徑")]
     GameNotConfigured { region: Region },
@@ -108,11 +114,11 @@ pub enum AppError {
     #[error("{reason}")]
     ActSetup { reason: String },
 
-    #[error("國際服 Dalamud 已被官方暫停使用；可在登入頁「進階 › 本次載入方式」選「不載入 Dalamud」後再登入")]
+    #[error("國際服 Dalamud 已被官方暫停使用；可在「編輯帳號 › 進階 › 本次載入方式」選「不載入 Dalamud」後再登入")]
     DalamudRemoteDisabled,
-    #[error("無法確認國際服 Dalamud 是否可用，已停止登入；可稍後再試，或在登入頁「進階 › 本次載入方式」選「不載入 Dalamud」後再登入")]
+    #[error("無法確認國際服 Dalamud 是否可用，已停止登入；可稍後再試，或在「編輯帳號 › 進階 › 本次載入方式」選「不載入 Dalamud」後再登入")]
     DalamudLeaseUnavailable,
-    #[error("Dalamud 目前只支援遊戲版本 {supported}，本機遊戲已是 {installed}（遊戲剛改版，需等 Dalamud 更新）；可在登入頁「進階 › 本次載入方式」選「不載入 Dalamud」後再登入，或選「強制載入（忽略遊戲版本）」自行承擔遊戲崩潰的風險")]
+    #[error("Dalamud 目前只支援遊戲版本 {supported}，本機遊戲已是 {installed}（遊戲剛改版，需等 Dalamud 更新）；可在「編輯帳號 › 進階 › 本次載入方式」選「不載入 Dalamud」後再登入，或選「強制載入（忽略遊戲版本）」自行承擔遊戲崩潰的風險")]
     DalamudGameVersionMismatch { supported: String, installed: String },
     /// 繁中服 Dalamud 推定是舊版遊戲用的（protocols §2.5「版本比對」）；yanmucorp 沒有支援版本資料，只能推定。
     #[error("繁中服 Dalamud 相容性尚未確認：Dalamud {tag}，遊戲 {installed}")]
@@ -121,7 +127,7 @@ pub enum AppError {
     Integrity { file: String },
     #[error("安裝失敗（{context}）")]
     Install { context: String },
-    #[error("Injector 失敗（exit code {exit_code:?}）")]
+    #[error("Dalamud 載入失敗（{}），這次沒有進入遊戲；請再登入一次，仍然失敗時可在「編輯帳號 › 進階 › 本次載入方式」選「不載入 Dalamud」", injector_exit(.exit_code))]
     InjectorFailed { exit_code: Option<i32> },
     #[error("遊戲啟動後立即結束（可能超過客戶端實例上限）")]
     GameExitedEarly,
@@ -152,6 +158,10 @@ pub enum AppError {
     /// 本次沒有輸入密碼，且帳號未儲存密碼（每次手動輸入模式）。
     #[error("請輸入密碼")]
     PasswordRequired,
+    /// 國際服手動 OTP 從收到到送出前等太久（閘道、boot 檢查、Lease）：沒有送出。前端以開頭
+    /// 「OTP 可能已過期：」辨識（`src/api.ts` `OTP_EXPIRED_PREFIX`），重新詢問 OTP 再登入；改訊息須同步改前端。
+    #[error("OTP 可能已過期：輸入後已等了 {seconds} 秒，這組 OTP 沒有送出；請輸入新的 OTP")]
+    OtpExpired { seconds: u64 },
     /// `open_news` 收到不在該服白名單內的網址（protocols §1.4.2、§2.7）；不回顯網址。
     #[error("只能開啟{region}官方網站的消息連結")]
     NewsLinkRejected { region: Region },
@@ -261,6 +271,22 @@ impl AppError {
 /// 錯誤訊息用的 MB（向上取整）。
 fn mib(bytes: &u64) -> u64 {
     bytes.div_ceil(1024 * 1024)
+}
+
+/// `None`＝等太久、已結束 Injector。
+fn injector_exit(exit_code: &Option<i32>) -> String {
+    match exit_code {
+        Some(code) => format!("代碼 {code}"),
+        None => "等太久沒有回應".to_string(),
+    }
+}
+
+/// 舊清單作廢後怎麼重新取得：國際服的清單要登入（session 註冊）才拿得到。
+fn stale_list_hint(region: &Region) -> &'static str {
+    match region {
+        Region::Global => "請重新登入國際服，重新檢查更新後再更新",
+        Region::Tw => "請重新檢查更新後再更新",
+    }
 }
 
 pub type AppResult<T> = Result<T, AppError>;

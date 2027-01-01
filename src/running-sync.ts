@@ -1,8 +1,40 @@
-import { DALAMUD_GAME_VERSION_MISMATCH_PREFIX, type Region, type RunningGame } from "./api.ts";
+import {
+  DALAMUD_GAME_VERSION_MISMATCH_PREFIX,
+  OTP_EXPIRED_PREFIX,
+  type OtpMode,
+  type Region,
+  type RunningGame,
+} from "./api.ts";
 
 /** 先讓國際服登入判斷遊戲是否需要更新；注入前仍會核對版本。 */
 export function canContinueAfterDalamudPrepareError(region: Region, message: string): boolean {
   return region === "global" && message.startsWith(DALAMUD_GAME_VERSION_MISMATCH_PREFIX);
+}
+
+/** 遊戲版本比 Dalamud 支援的新：更新遊戲也沒用，只能等 Dalamud。 */
+export interface GameAhead {
+  supported: string;
+  installed: string;
+}
+
+/** 從版本不符的訊息取出兩邊版本（固定寬度，可直接比字串）；遊戲比較舊（更新遊戲就會相符）或不是這種錯誤時回 null。 */
+export function gameAheadOfDalamud(region: Region, message: string): GameAhead | null {
+  if (!canContinueAfterDalamudPrepareError(region, message)) return null;
+  const [supported, installed] = message.match(/\d{4}\.\d{2}\.\d{2}\.\d{4}\.\d{4}/g) ?? [];
+  return supported && installed && installed > supported ? { supported, installed } : null;
+}
+
+/**
+ * 登入時沿用表單上先填的 OTP（`field` 是欄位內容，沒有 OTP 欄位為 null）。要先準備 Dalamud（可能下載好幾分鐘）時不沿用，
+ * 準備完才詢問，避免送出過期的碼。
+ */
+export function prefilledOtp(field: string | null, preparesDalamud: boolean): string | null {
+  return field === null || preparesDalamud ? null : field.trim();
+}
+
+/** 國際服手動 OTP 等太久、後端沒有送出：請使用者輸入新的 OTP 再登入一次。其他錯誤、其他 OTP 方式不重問。 */
+export function shouldReaskOtp(region: Region, otpMode: OtpMode, message: string): boolean {
+  return region === "global" && otpMode === "manual" && message.startsWith(OTP_EXPIRED_PREFIX);
 }
 
 const earlyExits = new Map<number, string>();

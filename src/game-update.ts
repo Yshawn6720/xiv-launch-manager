@@ -1,5 +1,6 @@
 import {
   api,
+  CANCELLED_MESSAGE,
   regionLabel,
   type ConfigView,
   type GameUpdateProgress,
@@ -7,7 +8,7 @@ import {
   type PatchState,
   type Region,
 } from "./api";
-import { config, h, run, runsActive } from "./app";
+import { config, errorText, h, run, runsActive } from "./app";
 import { draft, launching, loginMenu, renderLogin } from "./login";
 import {
   MB,
@@ -54,7 +55,7 @@ function gameUpdateState(p: GameUpdateProgress): ProgressState {
       return { text: `核對 patch ${p.patchIndex + 1}/${p.patchCount}`, done: 0, total: null, cancellable: true };
     case "elevate":
       resetSpeed();
-      return { text: "等待系統管理員權限（請在 Windows 的使用者帳戶控制視窗按「是」）", done: 0, total: null, cancellable: false };
+      return { text: "準備套用；若 Windows 詢問權限，請按「是」", done: 0, total: null, cancellable: false };
     case "apply":
       // 套用開始後不能取消：中途停下會留下半更新的遊戲檔。
       return {
@@ -78,6 +79,9 @@ export function startGameUpdate(region: Region): void {
         gameUpdating.progress = gameUpdateState(p);
         if (gameUpdateProgress) paintProgress(gameUpdateProgress, gameUpdating.progress);
       });
+    } catch (e) {
+      if (errorText(e) !== CANCELLED_MESSAGE) throw e;
+      return { text: "已取消；已經下載好的檔案會留著，下次接著更新", kind: "" };
     } finally {
       // 在 run() 重繪之前清掉，重建的面板就回到一般狀態。
       gameUpdating = null;
@@ -85,7 +89,7 @@ export function startGameUpdate(region: Region): void {
     if (region === "global") {
       // 國際服更新後以新的登入結果啟動：使用者再按一次「登入」（手動 OTP 重輸、自動 OTP 重新產生）。
       reloginPending = true;
-      return "國際服遊戲更新完成，請重新啟動以登入";
+      return "國際服遊戲更新完成，請再按一次「登入」";
     }
     return `${regionLabel("tw")}遊戲更新完成，可以登入`;
   }).then(() => document.getElementById("login-submit")?.focus());
@@ -205,7 +209,7 @@ export function patchStatus(region: Region): HTMLElement[] {
       ),
     );
   } else if (region === "global" && reloginPending) {
-    out.push(h("div", { class: "patch-note" }, h("p", {}, "更新完成，請重新啟動以登入（再按一次「登入」）")));
+    out.push(h("div", { class: "patch-note" }, h("p", {}, "更新完成，請再按一次「登入」")));
   }
   if (job) {
     gameUpdateProgress = progressView(`${label}遊戲更新進度`, true);

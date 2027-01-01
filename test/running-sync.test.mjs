@@ -1,7 +1,32 @@
 // 執行：node --test "test/*.test.mjs"（Node 22.18+／23.6+ 直接載入 .ts）
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { canContinueAfterDalamudPrepareError, clearEarlyExits, rememberEarlyExit, syncRunning, takeEarlyExit } from "../src/running-sync.ts";
+import {
+  canContinueAfterDalamudPrepareError,
+  clearEarlyExits,
+  gameAheadOfDalamud,
+  prefilledOtp,
+  rememberEarlyExit,
+  shouldReaskOtp,
+  syncRunning,
+  takeEarlyExit,
+} from "../src/running-sync.ts";
+
+test("要先準備 Dalamud 時不沿用表單上先填的 OTP，準備完再問；不準備就用表單上的碼", () => {
+  assert.equal(prefilledOtp("123456", true), null);
+  assert.equal(prefilledOtp(" 123456 ", false), "123456");
+  assert.equal(prefilledOtp(null, false), null);
+});
+
+const otpExpired = "OTP 可能已過期：輸入後已等了 21 秒，這組 OTP 沒有送出；請輸入新的 OTP";
+for (const [title, region, mode, message, reask] of [
+  ["國際服手動 OTP 等太久時重新詢問", "global", "manual", otpExpired, true],
+  ["自動 OTP 不重問", "global", "auto", otpExpired, false],
+  ["繁中服不重問", "tw", "manual", otpExpired, false],
+  ["其他登入錯誤不重問", "global", "manual", "帳號、密碼或 OTP 錯誤", false],
+]) {
+  test(title, () => assert.equal(shouldReaskOtp(region, mode, message), reask));
+}
 
 const versionMismatch = "Dalamud 目前只支援遊戲版本 2026.11.04.0000.0000，本機遊戲已是 2026.09.14.0000.0000";
 for (const [title, region, message, continues] of [
@@ -12,6 +37,17 @@ for (const [title, region, message, continues] of [
 ]) {
   test(title, () => assert.equal(canContinueAfterDalamudPrepareError(region, message), continues));
 }
+
+test("遊戲比 Dalamud 支援的新才需要先問；遊戲較舊、繁中服、其他錯誤都不問", () => {
+  const ahead = "Dalamud 目前只支援遊戲版本 2026.09.14.0000.0000，本機遊戲已是 2026.11.04.0000.0000（遊戲剛改版，需等 Dalamud 更新）";
+  assert.deepEqual(gameAheadOfDalamud("global", ahead), {
+    supported: "2026.09.14.0000.0000",
+    installed: "2026.11.04.0000.0000",
+  });
+  assert.equal(gameAheadOfDalamud("global", versionMismatch), null);
+  assert.equal(gameAheadOfDalamud("tw", ahead), null);
+  assert.equal(gameAheadOfDalamud("global", "安裝失敗（下載 Dalamud）"), null);
+});
 
 const main = { accountId: "tw-main", pid: 67244 };
 const intl = { accountId: "global-1", pid: 51000 };

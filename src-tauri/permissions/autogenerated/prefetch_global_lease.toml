@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-prefetch-global-lease"
+description = "Enables the prefetch_global_lease command without any pre-configured scope."
+commands.allow = ["prefetch_global_lease"]
+
+[[permission]]
+identifier = "deny-prefetch-global-lease"
+description = "Denies the prefetch_global_lease command without any pre-configured scope."
+commands.deny = ["prefetch_global_lease"]

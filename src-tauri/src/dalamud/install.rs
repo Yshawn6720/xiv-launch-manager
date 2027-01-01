@@ -2,6 +2,7 @@
 //! 下載與暫存目錄也供程式更新（`crate::update`）使用。
 //!
 //! 不變量：
+//! - 例外是 [`RESUMABLE_PREFIX`] 開頭的：未完成的下載，逐檔核對後沿用，不算殘留。
 //! - 正式目錄（`dalamud/…`、`runtime/…`、`assets/…`）只由 [`Staging::commit`] 的 rename 產生；
 //!   目錄存在＝曾經完整核對並提交過。
 //! - 呼叫端（衛月安裝、啟動、程式更新）經 app-wide mutex 串行，所以安裝開始前 `staging/` 底下的東西
@@ -28,7 +29,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::error::{AppError, AppResult};
-use crate::store::AppPaths;
+use crate::store::{AppPaths, retry_denied};
 
 /// 對 kamori、GitHub、NuGet 一律用本專案自己的 User-Agent，不冒用 XL 身分（protocols §1.4）。
 pub const USER_AGENT: &str = "xiv-launch-manager";
@@ -137,9 +138,9 @@ pub struct Progress {
     pub total: Option<u64>,
 }
 
-pub type ProgressFn = dyn Fn(Progress) + Send + Sync;
+pub type ProgressFn<'a> = dyn Fn(Progress) + Send + Sync + 'a;
 
-pub fn report(progress: &ProgressFn, stage: &str, done: u64, total: Option<u64>) {
+pub fn report(progress: &ProgressFn<'_>, stage: &str, done: u64, total: Option<u64>) {
     progress(Progress {
         stage: stage.to_string(),
         done,
@@ -162,13 +163,55 @@ pub fn http_client() -> AppResult<reqwest::Client> {
         .map_err(|e| AppError::network("建立 HTTP client", e))
 }
 
+/// 暫時性失敗重試前等多久；次數＝長度。
+pub(super) const BACKOFF: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
+
+/// [`send_retrying`] 最後一次的錯誤與已重試次數。
+pub(super) struct SendFailure {
+    pub error: reqwest::Error,
+    pub retries: usize,
+}
+
+/// 沒拿到回應（連不上、連線中途被關）或伺服器 5xx 是暫時性的，4xx 重試也一樣。
+fn is_temporary(err: &reqwest::Error) -> bool {
+    match err.status() {
+        Some(status) => status.is_server_error(),
+        None => !err.is_builder() && !err.is_redirect(),
+    }
+}
+
+/// 送出 GET、等到成功的標頭。尚未取得標頭就沒有寫入任何東西，暫時性失敗（kamori 偶爾會直接斷線，2027-01-02 實測）
+/// 依 [`BACKOFF`] 重試。`retry_timeouts` 為 `false` 時逾時不重試：使用者正在等一份小資料，不讓他多等幾倍。
+pub(super) async fn send_retrying(
+    mut request: reqwest::RequestBuilder,
+    retry_timeouts: bool,
+    on_retry: impl Fn(usize),
+) -> Result<reqwest::Response, SendFailure> {
+    let mut retries = 0;
+    loop {
+        let again = request.try_clone();
+        let error = match request.send().await.and_then(reqwest::Response::error_for_status) {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        let retry = is_temporary(&error) && (retry_timeouts || !error.is_timeout());
+        match (again, BACKOFF.get(retries)) {
+            (Some(again), Some(&delay)) if retry => {
+                retries += 1;
+                on_retry(retries);
+                tokio::time::sleep(delay).await;
+                request = again;
+            }
+            _ => return Err(SendFailure { error, retries }),
+        }
+    }
+}
+
 /// 取小型回應全文（版本資訊、hash 表）。錯誤只帶分類，不帶 URL 與回應原文。
 pub async fn fetch_bytes(request: reqwest::RequestBuilder, context: &str) -> AppResult<Vec<u8>> {
-    let response = request
-        .send()
+    let response = send_retrying(request, false, |_| {})
         .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| AppError::network(context, e))?;
+        .map_err(|e| AppError::network(context, e.error))?;
     let body = response
         .bytes()
         .await
@@ -215,7 +258,7 @@ pub async fn download_to_file(
     url: &str,
     dest: &Path,
     stage: &str,
-    progress: &ProgressFn,
+    progress: &ProgressFn<'_>,
     cancel: &CancelToken,
 ) -> AppResult<u64> {
     download(client, url, dest, None, stage, progress, cancel).await
@@ -230,7 +273,7 @@ pub async fn download_to_file_exact(
     dest: &Path,
     length: u64,
     stage: &str,
-    progress: &ProgressFn,
+    progress: &ProgressFn<'_>,
     cancel: &CancelToken,
 ) -> AppResult<u64> {
     download(client, url, dest, Some(length), stage, progress, cancel).await
@@ -242,7 +285,7 @@ async fn download(
     dest: &Path,
     expected: Option<u64>,
     stage: &str,
-    progress: &ProgressFn,
+    progress: &ProgressFn<'_>,
     cancel: &CancelToken,
 ) -> AppResult<u64> {
     if let Some(parent) = dest.parent() {
@@ -264,7 +307,7 @@ pub(super) async fn transfer(
     response: reqwest::Response,
     dest: &Path,
     stage: &str,
-    progress: &ProgressFn,
+    progress: &ProgressFn<'_>,
     cancel: &CancelToken,
 ) -> AppResult<Option<u64>> {
     let Some(total) = parallel_size(&response) else {
@@ -293,17 +336,15 @@ async fn send(
 ) -> AppResult<reqwest::Response> {
     cancel
         .race(async {
-            request
-                .send()
+            send_retrying(request, true, |_| {})
                 .await
-                .and_then(reqwest::Response::error_for_status)
-                .map_err(|e| AppError::network(stage, e))
+                .map_err(|e| AppError::network(stage, e.error))
         })
         .await
 }
 
 /// 值得分段時回傳總長度：200、長度已知（未經解壓）、夠大、宣告支援 byte range。
-fn parallel_size(response: &reqwest::Response) -> Option<u64> {
+pub(super) fn parallel_size(response: &reqwest::Response) -> Option<u64> {
     let ranges = response
         .headers()
         .get(ACCEPT_RANGES)
@@ -319,7 +360,7 @@ pub(super) async fn stream_to_file(
     mut response: reqwest::Response,
     dest: &Path,
     stage: &str,
-    progress: &ProgressFn,
+    progress: &ProgressFn<'_>,
     cancel: &CancelToken,
 ) -> AppResult<u64> {
     let total = response.content_length();
@@ -370,8 +411,8 @@ enum Attempt {
     Complete,
     /// 回應不是要求的範圍：狀態、長度、`Content-Range` 不符，或資料多於／少於要求。
     Mismatch,
-    /// 太慢而斷線；`received`＝這條連線收到的位元組數。
-    Stalled { received: u64 },
+    /// 太慢而斷線（`error` 為 `None`），或連不上、中途被斷線；`received`＝這條連線收到的位元組數。
+    Stalled { received: u64, error: Option<reqwest::Error> },
 }
 
 /// 分段並行下載到預先配置成 `total` 大小的 `dest`。回 `false`＝某段回應不符，呼叫端改單連線重下。
@@ -382,7 +423,7 @@ async fn download_ranges(
     dest: &Path,
     total: u64,
     stage: &str,
-    progress: &ProgressFn,
+    progress: &ProgressFn<'_>,
     cancel: &CancelToken,
 ) -> AppResult<bool> {
     File::create(dest)
@@ -441,7 +482,7 @@ async fn download_ranges(
     result
 }
 
-/// 下載 `[start, end]`（含端點）寫到 `dest` 的同一 offset。連線太慢（[`STALL_WINDOW`]）就斷線，以新連線
+/// 下載 `[start, end]`（含端點）寫到 `dest` 的同一 offset。連線太慢（[`STALL_WINDOW`]）就斷線，和被對方斷線一樣以新連線
 /// Range 續抓剩餘範圍，已寫入的不重下；連續超過 [`STALL_MAX_RETRIES`] 次換線都沒有進展回錯誤。
 /// 任一條連線的回應不符回 `false`。
 async fn fetch_range(job: Arc<RangeJob>, start: u64, end: u64) -> AppResult<bool> {
@@ -455,13 +496,20 @@ async fn fetch_range(job: Arc<RangeJob>, start: u64, end: u64) -> AppResult<bool
         match fetch_from(&job, &mut file, &mut next, end).await? {
             Attempt::Complete => return Ok(true),
             Attempt::Mismatch => return Ok(false),
-            Attempt::Stalled { received } => {
+            Attempt::Stalled { received, error } => {
                 idle_retries = if received >= STALL_MIN_PROGRESS { 0 } else { idle_retries + 1 };
                 if idle_retries > STALL_MAX_RETRIES {
-                    return Err(AppError::Network {
-                        context: job.stage.clone(),
-                        message: format!("連線速度持續過慢，重新連線 {STALL_MAX_RETRIES} 次仍未改善"),
+                    return Err(match error {
+                        Some(e) => AppError::network(job.stage.as_str(), e),
+                        None => AppError::Network {
+                            context: job.stage.clone(),
+                            message: format!("連線速度持續過慢，重新連線 {STALL_MAX_RETRIES} 次仍未改善"),
+                        },
                     });
+                }
+                if error.is_some() {
+                    // 對方剛斷線，立刻重連多半還是失敗。
+                    tokio::time::sleep(BACKOFF[0] * (idle_retries + 1)).await;
                 }
             }
         }
@@ -476,7 +524,7 @@ async fn fetch_from(
     end: u64,
 ) -> AppResult<Attempt> {
     let start = *next;
-    let mut response = job
+    let response = job
         .client
         .get(job.url.clone())
         .header(RANGE, format!("bytes={start}-{end}"))
@@ -485,8 +533,11 @@ async fn fetch_from(
         // 換線要的是新的 TCP 連線：分段連線用完就關，不回 pool，續抓才不會拿到已下載過一段的舊連線。
         .header(CONNECTION, "close")
         .send()
-        .await
-        .map_err(|e| AppError::network(job.stage.as_str(), e))?;
+        .await;
+    let mut response = match response {
+        Ok(response) => response,
+        Err(e) => return Ok(Attempt::Stalled { received: 0, error: Some(e) }),
+    };
     if response.status() != StatusCode::PARTIAL_CONTENT
         || response.content_length() != Some(end - start + 1)
         || !content_range_is(response.headers(), start, end, job.total)
@@ -502,8 +553,10 @@ async fn fetch_from(
         let deadline = window_start + STALL_WINDOW;
         // 時間窗內沒有新資料也要量速度。chunk() 可安全取消：還沒收到的資料留在連線上。
         if let Ok(chunk) = tokio::time::timeout_at(deadline, response.chunk()).await {
-            let Some(chunk) = chunk.map_err(|e| AppError::network(job.stage.as_str(), e))? else {
-                break if *next > end { Attempt::Complete } else { Attempt::Mismatch };
+            let chunk = match chunk {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break if *next > end { Attempt::Complete } else { Attempt::Mismatch },
+                Err(e) => break Attempt::Stalled { received: *next - start, error: Some(e) },
             };
             let len = chunk.len() as u64;
             if len > end + 1 - *next {
@@ -523,7 +576,7 @@ async fn fetch_from(
         }
         if now >= deadline {
             if rate < job.stall_rate() {
-                break Attempt::Stalled { received: *next - start };
+                break Attempt::Stalled { received: *next - start, error: None };
             }
             window_start = now;
             window_bytes = 0;
@@ -610,10 +663,15 @@ fn unsafe_entry() -> AppError {
 }
 
 /// 一次安裝用的唯一暫存目錄（`staging/<label>-<uuid>`）。drop 時整個刪除：
-/// 提交成功後只剩下載的壓縮檔，失敗或 future 被取消時連同半成品一起清掉。
+/// 提交成功後只剩下載的壓縮檔，失敗或 future 被取消時連同半成品一起清掉（[`Self::create_resumable`] 例外）。
 pub struct Staging {
     dir: PathBuf,
+    /// 沒提交成功也留著，給下次沿用。
+    keep: bool,
 }
+
+/// 可續用的暫存目錄名稱開頭；[`purge_stale`] 不清這些。
+pub(super) const RESUMABLE_PREFIX: &str = "assets-";
 
 impl Staging {
     pub fn create(paths: &AppPaths, label: &str) -> AppResult<Self> {
@@ -621,7 +679,15 @@ impl Staging {
             .staging_dir()
             .join(format!("{label}-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(&dir).map_err(|e| AppError::io("建立暫存目錄", e))?;
-        Ok(Self { dir })
+        Ok(Self { dir, keep: false })
+    }
+
+    /// 沒提交成功（失敗、取消、程式被關掉）就留在原處的暫存；下次以 [`resumable_dirs`] 找出來，逐檔核對後沿用。
+    pub(super) fn create_resumable(paths: &AppPaths, label: &str) -> AppResult<Self> {
+        debug_assert!(label.starts_with(RESUMABLE_PREFIX));
+        let mut staging = Self::create(paths, label)?;
+        staging.keep = true;
+        Ok(staging)
     }
 
     pub fn path(&self) -> &Path {
@@ -630,22 +696,33 @@ impl Staging {
 
     /// 提交點：把暫存目錄內的 `staged` rename 成 `target`。`target` 已存在時（核對失敗的舊版）
     /// 先移開；移開失敗代表仍被使用，整個提交失敗，舊目錄保持原樣。
-    pub fn commit(self, paths: &AppPaths, staged: &Path, target: &Path) -> AppResult<()> {
+    pub fn commit(mut self, paths: &AppPaths, staged: &Path, target: &Path) -> AppResult<()> {
         debug_assert!(staged.starts_with(&self.dir));
         let parent = target.parent().ok_or_else(|| AppError::Install {
             context: "安裝目錄沒有上層目錄".into(),
         })?;
         fs::create_dir_all(parent).map_err(|e| AppError::io("建立安裝目錄", e))?;
         if target.exists() {
-            let aside = move_aside(paths, target)?;
+            let aside = move_aside_with(paths, target, rename_retrying)?;
             remove_best_effort(&aside);
         }
-        fs::rename(staged, target).map_err(|e| AppError::io("提交安裝目錄", e))
+        rename_retrying(staged, target).map_err(|e| AppError::io("提交安裝目錄", e))?;
+        self.keep = false;
+        Ok(())
     }
+}
+
+/// 剛解壓的資料夾可能正被防毒軟體掃描（[`retry_denied`]）；等一下再試，免得整份下載作廢。一直被佔用（遊戲正在用）時
+/// 約 3 秒後照樣回錯。會阻塞，只在 blocking 執行緒呼叫。
+pub(super) fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
+    retry_denied(10, Duration::from_millis(300), || fs::rename(from, to))
 }
 
 impl Drop for Staging {
     fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
         // 刪除失敗只會留下殘留；暫存名稱唯一不影響之後安裝，下次 purge_stale 會再清。
         // quality-allow: Drop 無法回傳錯誤，清理失敗由下次 purge_stale 補救
         let _ = fs::remove_dir_all(&self.dir);
@@ -655,14 +732,22 @@ impl Drop for Staging {
 /// 把正式目錄 rename 到 `staging/retired-<uuid>`。Windows 上目錄內有檔案被開啟（遊戲正在用）時會失敗，
 /// 此時正式目錄不受影響。
 pub fn move_aside(paths: &AppPaths, target: &Path) -> AppResult<PathBuf> {
+    move_aside_with(paths, target, |from, to| fs::rename(from, to))
+}
+
+fn move_aside_with(
+    paths: &AppPaths,
+    target: &Path,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> AppResult<PathBuf> {
     let root = paths.staging_dir();
     fs::create_dir_all(&root).map_err(|e| AppError::io("建立暫存目錄", e))?;
     let aside = root.join(format!("retired-{}", uuid::Uuid::new_v4().simple()));
-    fs::rename(target, &aside).map_err(|e| AppError::io("移開舊版本（可能正被遊戲使用）", e))?;
+    rename(target, &aside).map_err(|e| AppError::io("移開舊版本（可能正被遊戲使用）", e))?;
     Ok(aside)
 }
 
-fn remove_best_effort(path: &Path) {
+pub(super) fn remove_best_effort(path: &Path) {
     let result = if path.is_dir() {
         fs::remove_dir_all(path)
     } else {
@@ -673,7 +758,19 @@ fn remove_best_effort(path: &Path) {
     let _ = result;
 }
 
-/// 清掉先前中斷留下的暫存。只能在 app-wide mutex 內呼叫（否則可能刪到進行中的安裝）。
+/// 先前以 `label` 建立、沒提交成功的可續用暫存。讀不到就當成沒有。
+pub(super) fn resumable_dirs(paths: &AppPaths, label: &str) -> Vec<PathBuf> {
+    let prefix = format!("{label}-");
+    fs::read_dir(paths.staging_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|name| name.starts_with(&prefix)))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// 清掉先前中斷留下的暫存（可續用的除外）。只能在 app-wide mutex 內呼叫（否則可能刪到進行中的安裝）。
 pub fn purge_stale(paths: &AppPaths) {
     // staging 不存在＝沒有殘留；讀不到目錄也不影響本次安裝（暫存名稱唯一）。
     // quality-allow: 殘留清理是 best-effort，讀不到目錄時沒有可清的東西
@@ -681,6 +778,9 @@ pub fn purge_stale(paths: &AppPaths) {
         return;
     };
     for entry in entries.flatten() {
+        if entry.file_name().to_str().is_some_and(|name| name.starts_with(RESUMABLE_PREFIX)) {
+            continue;
+        }
         remove_best_effort(&entry.path());
     }
 }
@@ -783,6 +883,7 @@ fn sevenz_error(e: sevenz_rust2::Error) -> AppError {
 pub enum HashAlgo {
     Md5,
     Sha1,
+    Sha256,
 }
 
 /// 檔案 hash，大寫 hex。
@@ -790,6 +891,7 @@ pub fn file_hash(path: &Path, algo: HashAlgo) -> io::Result<String> {
     match algo {
         HashAlgo::Md5 => digest_file::<md5::Md5>(path),
         HashAlgo::Sha1 => digest_file::<sha1::Sha1>(path),
+        HashAlgo::Sha256 => digest_file::<sha2::Sha256>(path),
     }
 }
 
@@ -893,13 +995,21 @@ pub fn still_complete(result: AppResult<()>) -> AppResult<bool> {
     }
 }
 
-/// 已提交的衛月本體每次以內含 hashes.json 重核；不存在或不符（被改動、刪檔）回 `false`，由呼叫端重裝。
-pub async fn committed_body_ok(target: &Path) -> AppResult<bool> {
+/// 已提交的衛月本體每次以內含 hashes.json 重核；不存在或不符（被改動、刪檔）就要下載，回傳進度要顯示的文字：
+/// 同一版卻重新下載時說明原因，玩家才知道不是又有新版。完好回 `None`。
+pub async fn body_download_stage(target: &Path) -> AppResult<Option<String>> {
     if !target.is_dir() {
-        return Ok(false);
+        return Ok(Some("下載 Dalamud".into()));
     }
     let dir = target.to_path_buf();
-    run_blocking("核對 Dalamud 本體", move || still_complete(verify_dalamud_body(&dir))).await
+    run_blocking("核對 Dalamud 本體", move || match verify_dalamud_body(&dir) {
+        Ok(()) => Ok(None),
+        Err(AppError::Integrity { file }) => {
+            Ok(Some(format!("重新下載 Dalamud（{file} 遺失或被更動，可能是防毒軟體）")))
+        }
+        Err(e) => Err(e),
+    })
+    .await
 }
 
 /// 衛月本體的提交流程（兩來源共用）：核對 `content` 後 rename 成 `target`。
@@ -1054,6 +1164,43 @@ mod tests {
         assert!(matches!(result, Err(AppError::Integrity { .. })));
         assert!(!target.exists());
         assert!(!staging_dir.exists());
+    }
+
+    /// 防毒掃描期間檔案被開著、資料夾改不了名：等它放開就提交成功，不作廢整份下載。
+    #[test]
+    fn commit_waits_for_a_file_that_is_briefly_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        let staging = Staging::create(&paths, "test").expect("staging");
+        let content = staging.path().join("content");
+        write(&content.join("a.dll"), b"a");
+        let open = File::open(content.join("a.dll")).expect("open");
+        let target = paths.runtime_dir("1.0.0");
+        fs::create_dir_all(paths.runtime_dir("")).expect("mkdir");
+        assert_eq!(
+            fs::rename(&content, &target).expect_err("開著檔案時改不了名").kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let scan = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            drop(open);
+        });
+        staging.commit(&paths, &content, &target).expect("commit");
+        scan.join().expect("join");
+        assert_eq!(fs::read(target.join("a.dll")).expect("read"), b"a");
+    }
+
+    #[test]
+    fn purge_keeps_only_resumable_downloads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::new(dir.path().to_path_buf());
+        let label = format!("{RESUMABLE_PREFIX}src");
+        drop(Staging::create_resumable(&paths, &label).expect("staging"));
+        write(&paths.staging_dir().join("goatcorp-1/x.zip"), b"x");
+        purge_stale(&paths);
+        assert_eq!(resumable_dirs(&paths, &label).len(), 1);
+        assert!(!paths.staging_dir().join("goatcorp-1").exists());
+        assert!(resumable_dirs(&paths, "assets-other").is_empty());
     }
 
     #[test]
@@ -1282,17 +1429,13 @@ mod tests {
         assert_eq!(n, LARGE as u64);
         assert!(fs::read(&dest).expect("read") == *body, "內容不同");
         let ranges = stub.ranges();
-        assert_eq!(ranges.len(), 1 + PARALLEL_SEGMENTS as usize);
         assert_eq!(ranges[0], None, "第一個請求只取標頭");
-        // 各段首尾相接、涵蓋整個檔案。
-        let mut segments: Vec<(usize, usize)> = ranges[1..].iter().map(range_of).collect();
-        segments.sort_unstable();
-        let mut next = 0;
-        for (start, end) in segments {
-            assert_eq!(start, next);
-            next = end + 1;
+        // 每段各一個請求；機器忙時某段可能換線續抓而多出請求，不算錯。
+        for i in 0..PARALLEL_SEGMENTS as usize {
+            assert!(requests_in(&ranges[1..], segment(i)).contains(&segment(i)), "{ranges:?}");
         }
-        assert_eq!(next, LARGE);
+        assert_eq!(segment(0).0, 0);
+        assert_eq!(segment(PARALLEL_SEGMENTS as usize - 1).1, LARGE - 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1487,6 +1630,55 @@ mod tests {
             let (resume, resume_end) = requests[1];
             assert!(resume >= start + FAST && resume_end == end, "{requests:?}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropped_segment_resumes_without_starting_over() {
+        const SENT: usize = 300 * 1024;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let body = sample_body(LARGE);
+        let (start, end) = segment(2);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/latest.zip", listener.local_addr().expect("addr"));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (served, requests) = (Arc::clone(&body), Arc::clone(&log));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (body, log) = (Arc::clone(&served), Arc::clone(&requests));
+                std::thread::spawn(move || {
+                    // 第三段的第一條連線送出一部分就斷；其他照常。
+                    let mut head = Vec::new();
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                    while reader.read_until(b'\n', &mut head).is_ok_and(|n| n > 2) {}
+                    let head = String::from_utf8(head).expect("head").to_ascii_lowercase();
+                    let range = head.lines().find_map(|l| l.strip_prefix("range: ")).map(str::to_string);
+                    let first = {
+                        let mut log = log.lock().expect("lock");
+                        let first = !log.contains(&range);
+                        log.push(range.clone());
+                        first
+                    };
+                    let (from, to) = range.as_ref().map_or((0, LARGE - 1), |_| range_of(&range));
+                    let part = match range {
+                        Some(_) => format!("206 Partial Content\r\nContent-Range: bytes {from}-{to}/{LARGE}"),
+                        None => "200 OK".into(),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {part}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        to + 1 - from
+                    );
+                    let stop = if first && from == start { from + SENT } else { to + 1 };
+                    let mut stream = stream;
+                    let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&body[from..stop]));
+                });
+            }
+        });
+        let dest = dir.path().join("out.bin");
+        let cancel = DownloadCancel::default();
+        fetch(&url, &dest, &cancel.token()).await.expect("download");
+        assert!(fs::read(&dest).expect("read") == *body, "內容不同");
+        let requests = requests_in(&log.lock().expect("lock"), (start, end));
+        assert_eq!(requests, [(start, end), (start + SENT, end)]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

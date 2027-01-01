@@ -8,12 +8,14 @@ mod dll_version;
 mod goatcorp;
 mod install;
 mod profile;
+mod prune;
 mod runner;
 mod runtime;
 mod yanmucorp;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -21,11 +23,12 @@ use serde::Serialize;
 
 use crate::error::{AppError, AppResult};
 use crate::region::Region;
-use crate::store::{AppPaths, DalamudChannel, Profile, YanmucorpVersion};
+use crate::store::{AppPaths, Config, DalamudChannel, Profile, YanmucorpVersion};
 
 pub use detect::{DetectedDalamudData, detect_from_env};
 pub use dll_version::file_version;
 pub use install::{CancelToken, DownloadCancel, Progress, Staging, download_to_file, download_to_file_exact, fetch_bytes, http_client, ProgressFn, parse_json, safe_relative_path};
+pub use prune::retire_old_versions;
 pub use profile::{
     GameProcess, account_processes, discard_profile_dir, duplicate_profile_data, ensure_profile_paths, is_alive,
     mark_account_running, mark_running_or_warn, profile_data_dir, profile_in_use, profile_log_dir, profiles_in_use,
@@ -50,6 +53,8 @@ pub struct PreparedDalamud {
     pub version: String,
     pub inject_mode: InjectMode,
     checked_game_version: Option<String>,
+    /// 這次真的下載了東西；`false`＝全部都已是最新，只核對過。
+    pub downloaded: bool,
 }
 
 /// 依版本選擇確保本體、runtime、assets 就緒（`install_dir`＝該區服遊戲安裝根目錄）。下載前先比對本機遊戲版本：
@@ -60,10 +65,18 @@ pub async fn prepare(
     channel: &DalamudChannel,
     install_dir: &Path,
     check: GameVersionCheck,
-    progress: &install::ProgressFn,
+    progress: &install::ProgressFn<'_>,
     cancel: &CancelToken,
 ) -> AppResult<PreparedDalamud> {
     install::purge_stale(paths);
+    install::report(progress, "檢查 Dalamud 版本", 0, None);
+    let received = AtomicBool::new(false);
+    let progress: &install::ProgressFn<'_> = &|p: Progress| {
+        if p.done > 0 {
+            received.store(true, Ordering::Relaxed);
+        }
+        progress(p);
+    };
     let client = install::http_client()?;
     match channel {
         DalamudChannel::Goatcorp => {
@@ -94,10 +107,24 @@ pub async fn prepare(
                 version: info.assembly_version,
                 inject_mode: InjectMode::Launch,
                 checked_game_version,
+                downloaded: received.load(Ordering::Relaxed),
             })
         }
         DalamudChannel::Yanmucorp { version } => {
-            let tag = cancel.race(yanmucorp::resolve_tag(&client, version)).await?;
+            let tag = match cancel.race(yanmucorp::resolve_tag(&client, version)).await {
+                // 版本清單查不到（例如 GitHub 限制同一個 IP 的查詢次數）不該擋住登入：改用已下載的最新版，照樣比對
+                // 遊戲版本。設定頁的「檢查更新」（`Skip`）不頂替，否則會說成已是最新版。
+                Err(AppError::Network { context, message }) if check == GameVersionCheck::Enforce => {
+                    match installed_version(channel, &list_installed(paths)?) {
+                        Some(v) => {
+                            eprintln!("{context}：{message}；改用已下載的 {}", v.version);
+                            v.version.clone()
+                        }
+                        None => return Err(AppError::Network { context, message }),
+                    }
+                }
+                result => result?,
+            };
             let checked_game_version = yanmucorp::check_game_version(paths, &tag, install_dir, check)?;
             let injector_dir = yanmucorp::ensure_body(&client, paths, &tag, progress, cancel).await?;
             let runtime_dir = runtime::ensure_nuget(
@@ -126,6 +153,7 @@ pub async fn prepare(
                 // 客戶端找不到修補目標（Nops Num:-1）而殺掉遊戲；改由本程式起遊戲後 attach（§2.5 備案）。
                 inject_mode: InjectMode::Attach,
                 checked_game_version,
+                downloaded: received.load(Ordering::Relaxed),
             })
         }
     }
@@ -203,7 +231,7 @@ impl PreparedCache {
         let dirs_present =
             prepared.assets_dir.is_dir() && (!cached.runtime_present || prepared.runtime_dir.is_dir());
         // 重核不符或讀不到都不沿用：完整準備會再核對一次，不符就重新下載，讀不到就回報錯誤。
-        let body_ok = matches!(install::committed_body_ok(&prepared.injector_dir).await, Ok(true));
+        let body_ok = matches!(install::body_download_stage(&prepared.injector_dir).await, Ok(None));
         (dirs_present && body_ok).then_some(prepared)
     }
 
@@ -317,20 +345,25 @@ fn numeric_segments(version: &str) -> Option<Vec<u64>> {
     version.split('.').map(|s| s.parse().ok()).collect()
 }
 
+/// 有帳號套用這個來源的設定檔。沒有的話，登入不會更新它，提醒也就永遠不會消失，所以不提醒。
+fn used_by_account(config: &Config, channel: &DalamudChannel) -> bool {
+    config.accounts.iter().filter_map(|a| a.profile_id.as_ref()).any(|id| {
+        config.profiles.iter().any(|p| &p.id == id && p.channel == *channel)
+    })
+}
+
 /// 首頁只查版本資訊：不準備 runtime、下載、驗證或修改安裝目錄。
 pub(crate) async fn available_updates(
     paths: &AppPaths,
-    profiles: &[Profile],
+    config: &Config,
 ) -> AppResult<[(Region, Option<String>); 2]> {
     let installed = list_installed(paths)?;
     let global = DalamudChannel::Goatcorp;
     let tw = DalamudChannel::Yanmucorp { version: YanmucorpVersion::Latest };
-    let global_version = installed_version(&global, &installed);
-    let tw_version = if profiles.iter().any(|profile| profile.channel == tw) {
-        installed_version(&tw, &installed)
-    } else {
-        None
+    let current = |channel| {
+        used_by_account(config, channel).then(|| installed_version(channel, &installed)).flatten()
     };
+    let (global_version, tw_version) = (current(&global), current(&tw));
     if global_version.is_none() && tw_version.is_none() {
         return Ok([(Region::Global, None), (Region::Tw, None)]);
     }
@@ -471,6 +504,26 @@ mod tests {
     }
 
     #[test]
+    fn update_reminder_needs_an_account_using_that_channel() {
+        let config = |bound: &str| -> Config {
+            serde_json::from_value(serde_json::json!({
+                "games": {},
+                "accounts": [{"id": "a", "name": "", "region": "global", "username": "u", "otp": "none",
+                              "profileId": bound}],
+                "profiles": [
+                    {"id": "g", "name": "g", "injectionDelayMs": 0, "channel": {"source": "goatcorp"}},
+                    {"id": "t", "name": "t", "injectionDelayMs": 0,
+                     "channel": {"source": "yanmucorp", "version": {"kind": "latest"}}}
+                ]
+            }))
+            .expect("config")
+        };
+        let (global, tw) = (DalamudChannel::Goatcorp, yanmucorp(YanmucorpVersion::Latest));
+        assert!(used_by_account(&config("g"), &global) && !used_by_account(&config("g"), &tw));
+        assert!(used_by_account(&config("t"), &tw) && !used_by_account(&config("t"), &global));
+    }
+
+    #[test]
     fn update_reminders_compare_numeric_versions_and_ignore_pinned_tags() {
         let global = DalamudChannel::Goatcorp;
         assert!(is_newer(&global, "15.0.9.0", "15.0.10.0"));
@@ -532,6 +585,7 @@ mod tests {
             version: "26-10-03-01".into(),
             inject_mode: InjectMode::Attach,
             checked_game_version: Some(GAME_VERSION.into()),
+            downloaded: false,
         };
         (prepared, install_dir)
     }

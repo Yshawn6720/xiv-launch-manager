@@ -82,12 +82,13 @@ const MESSAGE_FADE_MS = 240;
 let messageTimer: number | undefined;
 let lastMessage = "";
 
-export function say(text: string, kind: "ok" | "error" | "" = ""): void {
+/** 錯誤與 sticky 的訊息留到下一則訊息為止：原因與下一步要來得及看。 */
+export function say(text: string, kind: "ok" | "error" | "" = "", sticky = kind === "error"): void {
   window.clearTimeout(messageTimer);
   lastMessage = text;
   message.textContent = text;
   message.className = kind;
-  if (text) {
+  if (text && !sticky) {
     messageTimer = window.setTimeout(() => {
       message.classList.add("is-fading");
       messageTimer = window.setTimeout(() => (message.textContent = ""), MESSAGE_FADE_MS);
@@ -104,8 +105,8 @@ export function errorText(e: unknown): string {
   return typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
 }
 
-/** 動作完成時的訊息：字串為成功樣式；完成但結果不是成功（例如檢查發現問題）時指定樣式。 */
-export type RunResult = string | { text: string; kind: "ok" | "error" | "" } | null;
+/** 動作完成時的訊息：字串為成功樣式；完成但結果不是成功（例如檢查發現問題）時指定樣式，sticky＝不自動淡出。 */
+export type RunResult = string | { text: string; kind: "ok" | "error" | ""; sticky?: boolean } | null;
 
 /** 進行中的 run() 數；背景動作（例如台服遊戲更新自動檢查）據此避開正在鎖住面板的動作。 */
 export let runsActive = 0;
@@ -123,7 +124,7 @@ export async function run(label: string, action: () => Promise<RunResult | void>
     const done = await action();
     if (done === null) say("");
     else if (typeof done === "string" || done === undefined) say(done ?? `${label}完成`, "ok");
-    else say(done.text, done.kind);
+    else say(done.text, done.kind, done.sticky);
   } catch (e) {
     const text = errorText(e);
     // 使用者自己按「取消」的下載不算錯誤。

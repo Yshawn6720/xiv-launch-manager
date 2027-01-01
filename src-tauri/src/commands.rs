@@ -47,6 +47,8 @@ pub struct AppState {
     pub act_targets: act_bridge::ActTargets,
     /// 登入前先準備好的衛月（`install_dalamud` 的結果），緊接著的 `launch_account` 沿用一次。
     pub prepared_dalamud: dalamud::PreparedCache,
+    /// 國際服手動 OTP 登入的一次性預取（protocols §1.4）。
+    pub global_lease: launch::LeaseCache,
     /// FFXIV 插件最新版的記憶體快取（protocols §6.6）。
     pub act_plugin_latest: LatestCache,
     /// 本程式開的遊戲結束時判定角色「最後由哪個帳號使用」。
@@ -78,10 +80,16 @@ pub struct ConfigView {
     pub data_dir: String,
     pub ui: UiSettings,
     pub external_pack: ExternalPack,
+    /// 輔助狀態（佔用紀錄、已下載的 Dalamud、帳號執行紀錄）讀不到時的說明；該項以空值顯示，其他欄位照常。
+    pub warnings: Vec<String>,
 }
 
 #[tauri::command]
 pub async fn get_config(state: State<'_, AppState>) -> AppResult<ConfigView> {
+    config_view(&state).await
+}
+
+async fn config_view(state: &AppState) -> AppResult<ConfigView> {
     let _guard = state.config_lock.lock().await;
     let config = store::load_config(&state.paths)?;
     let mut accounts = Vec::with_capacity(config.accounts.len());
@@ -92,18 +100,25 @@ pub async fn get_config(state: State<'_, AppState>) -> AppResult<ConfigView> {
             account,
         });
     }
-    let in_use = dalamud::profiles_in_use(&state.paths)
-        .inspect_err(|e| eprintln!("{e}"))
-        .unwrap_or_default();
-    let profiles_in_use = config
-        .profiles
-        .iter()
-        .filter(|p| in_use.contains(&p.id))
-        .map(|p| p.id.clone())
-        .collect();
-    let installed = dalamud::list_installed(&state.paths)
-        .inspect_err(|e| eprintln!("無法列出已安裝的 Dalamud：{e}"))
-        .unwrap_or_default();
+    // 輔助狀態只影響畫面的一部分：讀不到就該項用空值、附一則說明，其他分頁照常。放行不降級：帶 Dalamud 登入、
+    // 複製、刪除設定檔各自重讀佔用紀錄，讀不到就拒絕。
+    let mut warnings = Vec::new();
+    let mut degrade = |impact: &str, e: AppError| {
+        eprintln!("{impact}：{e}");
+        warnings.push(format!("{impact}：{e}"));
+    };
+    let profiles_in_use = dalamud::profiles_in_use(&state.paths, &config.profiles).unwrap_or_else(|e| {
+        degrade("Dalamud 設定檔的「使用中」暫時無法顯示，帶 Dalamud 登入、複製與刪除設定檔會先被擋下", e);
+        Vec::new()
+    });
+    let installed = dalamud::list_installed(&state.paths).unwrap_or_else(|e| {
+        degrade("無法列出已下載的 Dalamud，版本資訊暫不顯示", e);
+        Vec::new()
+    });
+    let accounts_running = dalamud::running_accounts(&state.paths).unwrap_or_else(|e| {
+        degrade("無法讀取帳號的執行紀錄，「遊戲執行中」標示暫不顯示", e);
+        Vec::new()
+    });
     let profile_info = config
         .profiles
         .iter()
@@ -116,12 +131,11 @@ pub async fn get_config(state: State<'_, AppState>) -> AppResult<ConfigView> {
         profiles_in_use,
         profile_info,
         installed,
-        accounts_running: dalamud::running_accounts(&state.paths)
-            .inspect_err(|e| eprintln!("無法讀取帳號執行紀錄：{e}"))
-            .unwrap_or_default(),
+        accounts_running,
         data_dir: state.paths.root().display().to_string(),
         ui: config.ui,
         external_pack: config.external_pack,
+        warnings,
     })
 }
 
@@ -709,12 +723,23 @@ fn check_data_dir(
 /// 只移除設定，profile 資料夾（插件與設定）保留，避免誤刪使用者資料。
 #[tauri::command]
 pub async fn delete_profile(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    delete_profile_checked(&state, &id).await
+}
+
+/// 持 app-wide 鎖（刪除期間不會有登入開始用它）；正被遊戲使用（依 id 或資料夾）或佔用紀錄讀不到就不刪。
+async fn delete_profile_checked(state: &AppState, id: &str) -> AppResult<()> {
     let _guard = state.launch_lock.lock().await;
-    if dalamud::profile_in_use(&state.paths, &id)? {
+    let profile = {
+        let _config = state.config_lock.lock().await;
+        store::load_config(&state.paths)?.profiles.into_iter().find(|p| p.id == id)
+    };
+    if let Some(profile) = &profile
+        && dalamud::profile_in_use(&state.paths, profile)?
+    {
         return Err(AppError::DeleteProfileRunning);
     }
-    update_config(&state, |c| {
-        if c.accounts.iter().any(|a| a.profile_id.as_deref() == Some(id.as_str())) {
+    update_config(state, |c| {
+        if c.accounts.iter().any(|a| a.profile_id.as_deref() == Some(id)) {
             return Err(AppError::ProfileHasAccounts);
         }
         c.profiles.retain(|p| p.id != id);
@@ -793,7 +818,7 @@ async fn duplicate(
     state: &AppState,
     id: &str,
     name: Option<&str>,
-    progress: &ProgressFn,
+    progress: &ProgressFn<'_>,
 ) -> AppResult<DuplicatedProfile> {
     let _guard = state.launch_lock.lock().await;
     let cancel = state.download_cancel.token();
@@ -801,7 +826,7 @@ async fn duplicate(
         let _config = state.config_lock.lock().await;
         launch::find_profile(&store::load_config(&state.paths)?, id)?.clone()
     };
-    if dalamud::profile_in_use(&state.paths, &source.id)? {
+    if dalamud::profile_in_use(&state.paths, &source)? {
         return Err(AppError::DuplicateProfileRunning {
             profile: source.name,
         });
@@ -857,6 +882,15 @@ fn install_channel(region: Region, version: Option<YanmucorpVersion>) -> AppResu
     }
 }
 
+/// [`install_dalamud`] 的結果。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledDalamud {
+    pub version: String,
+    /// `false`＝本來就是最新，沒有下載任何東西。
+    pub downloaded: bool,
+}
+
 /// 下載並安裝某區服的衛月（不啟動遊戲）；安裝目錄依版本共用，與設定檔無關。回傳安裝好的版本。
 /// `version_check` 為 `Skip` 時不比對遊戲版本：國際服登入前準備選了「強制載入」，或擴充功能頁下載繁中服
 /// （台服登入本身由 `launch_account` 準備；protocols §1.5、§2.5「版本比對」）。
@@ -867,7 +901,7 @@ pub async fn install_dalamud(
     region: Region,
     version: Option<YanmucorpVersion>,
     version_check: dalamud::GameVersionCheck,
-) -> AppResult<String> {
+) -> AppResult<InstalledDalamud> {
     let _guard = state.launch_lock.lock().await;
     state.prepared_dalamud.clear();
     let channel = install_channel(region, version)?;
@@ -889,7 +923,15 @@ pub async fn install_dalamud(
     )
     .await?;
     state.prepared_dalamud.store(&channel, &install, version_check, &prepared);
-    Ok(prepared.version)
+    Ok(InstalledDalamud { version: prepared.version, downloaded: prepared.downloaded })
+}
+
+/// 國際服手動 OTP 帶衛月登入前先取 Lease（protocols §1.4），讓使用者輸入 OTP 後的登入不必再等它。不經
+/// launch_lock：要與同時進行的 `install_dalamud` 並行；只更新記憶體裡的 Lease。
+#[tauri::command]
+pub async fn prefetch_global_lease(state: State<'_, AppState>, account_id: String) -> AppResult<String> {
+    let lease = global::fetch_lease().await?;
+    Ok(state.global_lease.store(account_id, lease, std::time::Instant::now()))
 }
 
 /// 取消進行中的下載（`install_dalamud`、`launch_account` 的準備階段、`install_app_update`、
@@ -956,6 +998,7 @@ pub async fn launch_account(
         &state.pending_updates,
         &state.act_targets,
         &state.prepared_dalamud,
+        &state.global_lease,
         &state.character_usage,
         &account_id,
         options,
@@ -1120,10 +1163,14 @@ pub async fn get_running_status(state: State<'_, AppState>) -> AppResult<Running
         .into_iter()
         .map(|(account_id, pid)| RunningGame { account_id, pid })
         .collect();
+    let profiles = {
+        let _guard = state.config_lock.lock().await;
+        store::load_config(&state.paths)?.profiles
+    };
     Ok(RunningStatus {
         act: ActStatusByRegion { global, tw },
         games,
-        profiles_in_use: dalamud::profiles_in_use(&state.paths)?,
+        profiles_in_use: dalamud::profiles_in_use(&state.paths, &profiles)?,
     })
 }
 
@@ -1173,7 +1220,7 @@ pub async fn get_extension_updates(state: State<'_, AppState>) -> AppResult<Vec<
     }
     let (act, dalamud) = tokio::join!(
         act_update_reminders(&state, &config.act),
-        dalamud::available_updates(&state.paths, &config.profiles),
+        dalamud::available_updates(&state.paths, &config),
     );
     let mut updates: Vec<_> = act.into_iter().flatten().map(ExtensionUpdate::Act).collect();
     match dalamud {
@@ -1642,6 +1689,7 @@ mod tests {
         AppState {
             act_targets: act_bridge::ActTargets::new(paths.clone()),
             prepared_dalamud: dalamud::PreparedCache::default(),
+            global_lease: launch::LeaseCache::default(),
             character_usage: characters::usage::UsageWatch::new(paths.clone()),
             paths,
             launch_lock: Mutex::new(()),
@@ -1876,7 +1924,7 @@ mod tests {
         let me = dalamud::process_identity(std::process::id())
             .expect("identity")
             .expect("current process is alive");
-        dalamud::mark_running(paths, "busy", &me).expect("mark");
+        dalamud::mark_running(paths, &config.profiles[1], &me).expect("mark");
         assert!(matches!(
             duplicate(&state, "busy", None, &ignore_progress).await,
             Err(AppError::DuplicateProfileRunning { profile }) if profile == "name-busy"
@@ -1898,6 +1946,126 @@ mod tests {
         after.sort();
         assert_eq!(after, profile_dirs);
         assert!(entries(&paths.staging_dir()).is_empty());
+    }
+
+    /// 輔助狀態檔不存在：照常、沒有提示。內容壞掉或被佔用：設定、帳號、設定檔照常回傳，只有受影響的欄位是空的並附說明
+    /// （含檔名；佔用紀錄還要說帶 Dalamud 登入、複製、刪除會被擋下）。
+    #[tokio::test]
+    async fn config_view_degrades_only_unreadable_auxiliary_state() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(&dir.path().join("app"));
+        let paths = &state.paths;
+        let config = Config {
+            profiles: vec![profile("p1", DalamudChannel::Goatcorp, None)],
+            ..Default::default()
+        };
+        store::save_config(paths, &config).expect("save");
+        let assert_main_intact = |view: &ConfigView| {
+            assert_eq!(view.profiles.len(), 1);
+            assert_eq!(view.profile_info.len(), 1);
+            assert_eq!(view.data_dir, paths.root().display().to_string());
+        };
+
+        let view = config_view(&state).await.expect("no state files");
+        assert_main_intact(&view);
+        assert!(view.warnings.is_empty(), "{:?}", view.warnings);
+
+        // 佔用紀錄壞掉。
+        let records = paths.profiles_running_file();
+        std::fs::create_dir_all(records.parent().expect("state dir")).expect("mkdir");
+        std::fs::write(&records, b"{\"p1\":[").expect("corrupt");
+        let view = config_view(&state).await.expect("corrupt records");
+        assert_main_intact(&view);
+        assert!(view.profiles_in_use.is_empty());
+        assert!(
+            matches!(view.warnings.as_slice(), [w] if w.contains("profiles_running.json") && w.contains("不載入 Dalamud")),
+            "{:?}",
+            view.warnings
+        );
+        std::fs::remove_file(&records).expect("rm");
+
+        // 帳號執行紀錄內容損毀或被佔用，都要讓使用者知道標示暫缺。
+        let accounts = paths.accounts_running_file();
+        std::fs::write(&accounts, b"{").expect("corrupt accounts");
+        let view = config_view(&state).await.expect("corrupt accounts");
+        assert_main_intact(&view);
+        assert!(view.accounts_running.is_empty());
+        assert!(matches!(view.warnings.as_slice(), [w] if w.contains("accounts_running.json") && w.contains("損毀")));
+        assert_eq!(std::fs::read(&accounts).expect("read"), b"{");
+        {
+            let _locked = std::fs::OpenOptions::new().read(true).share_mode(0).open(&accounts).expect("lock");
+            let view = config_view(&state).await.expect("locked accounts");
+            assert_main_intact(&view);
+            assert!(view.accounts_running.is_empty());
+            assert!(
+                matches!(view.warnings.as_slice(), [w] if w.contains("accounts_running.json")),
+                "{:?}",
+                view.warnings
+            );
+        }
+        std::fs::remove_file(&accounts).expect("rm");
+
+        // Dalamud 目錄讀不到（來源資料夾位置是個檔案）。
+        put(paths.root(), "dalamud/goatcorp", b"not a dir");
+        let view = config_view(&state).await.expect("unreadable dalamud dir");
+        assert_main_intact(&view);
+        assert!(view.installed.is_empty());
+        assert!(
+            matches!(view.warnings.as_slice(), [w] if w.contains("Dalamud")),
+            "{:?}",
+            view.warnings
+        );
+    }
+
+    /// 刪除設定檔：遊戲正在用就拒絕並說明原因、設定檔還在；沒在用的可刪；遊戲結束後可刪；佔用紀錄讀不到也拒絕。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_refuses_profile_in_use_and_allows_it_after_the_game_ends() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(&dir.path().join("app"));
+        let paths = &state.paths;
+        let config = Config {
+            profiles: vec![
+                profile("busy", DalamudChannel::Goatcorp, None),
+                profile("idle", DalamudChannel::Goatcorp, None),
+                profile("unknown", DalamudChannel::Goatcorp, None),
+            ],
+            ..Default::default()
+        };
+        store::save_config(paths, &config).expect("save");
+        let ids = || -> Vec<String> {
+            store::load_config(paths).expect("config").profiles.into_iter().map(|p| p.id).collect()
+        };
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let mut child = std::process::Command::new(Path::new(&system_root).join(r"System32\waitfor.exe"))
+            .args(["/t", "120", &format!("xlm{}", uuid::Uuid::new_v4().simple())])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start stand-in game");
+        let game = dalamud::process_identity(child.id()).expect("identity").expect("alive");
+        dalamud::mark_running(paths, &config.profiles[0], &game).expect("mark");
+
+        let refused = delete_profile_checked(&state, "busy").await;
+        let idle = delete_profile_checked(&state, "idle").await;
+        let after_refusal = ids();
+        child.kill().expect("kill");
+        child.wait().expect("reap");
+
+        assert!(matches!(refused, Err(AppError::DeleteProfileRunning)), "{refused:?}");
+        assert!(AppError::DeleteProfileRunning.to_string().contains("請先關閉遊戲"));
+        idle.expect("沒在用的可刪");
+        assert_eq!(after_refusal, ["busy", "unknown"]);
+        delete_profile_checked(&state, "busy").await.expect("遊戲結束後可刪");
+        assert_eq!(ids(), ["unknown"]);
+
+        std::fs::write(paths.profiles_running_file(), b"{").expect("corrupt records");
+        assert!(matches!(
+            delete_profile_checked(&state, "unknown").await,
+            Err(AppError::ProfileUsageUnavailable { .. })
+        ));
+        assert_eq!(ids(), ["unknown"]);
     }
 
     #[test]

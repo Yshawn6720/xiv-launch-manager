@@ -6,13 +6,16 @@
 //! - pending 只存解析後的清單、安裝根目錄與送出的版本，不存 UID／SID。
 //! - [`update_game`] 的呼叫端持有 app-wide launch mutex 到回傳為止（國際服經 helper 時含 UAC 與 helper 執行）。
 //! - 第一筆寫入遊戲目錄前寫 dirty 標記並落盤；只有確定沒寫壞遊戲目錄的結果才清除。
-//! - 套用前的失敗（下載、核對、取消）只刪本次的 patch 檔，不留標記、不提示修復。
-//! - 一開始套用，pending 就作廢（版本可能已推進）：之後要重新檢查（台服）或重新登入（國際服）。
+//! - 套用前的失敗（下載、核對、取消）不留標記、不提示修復；已核對過的 patch 檔留著，下次同一份清單直接沿用，
+//!   不必重新下載。不在清單裡的、或已經是最新版本時，留著的檔就刪掉。
+//! - 一開始套用，pending 就作廢（版本可能已推進）：之後要重新檢查（台服）或重新登入（國際服）。沒寫入任何東西就
+//!   停下、且安裝版本沒變時放回，可以直接再試。
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -118,12 +121,36 @@ pub struct PendingUpdate {
 }
 
 impl PendingUpdate {
-    fn still_applies(&self, region: Region, install: &Path) -> bool {
-        self.install == install
-            && required_game_version(region, install).is_ok_and(|ver| ver == self.versions.game)
-            && (1..=u8::MAX).zip(&self.versions.expansions).all(|(n, expected)| {
-                game::expansion_version(install, n).is_ok_and(|current| &current == expected)
-            })
+    /// 清單是否仍適用於目前設定的安裝：路徑相同，且當時送出的每個版本檔（含「當時沒有」）重讀一次都一樣。
+    /// 不適用時回給使用者看的原因；讀不到版本檔也算不適用（無法確認就不套用）。
+    fn stale_reason(&self, region: Region, install: &Path) -> Option<String> {
+        if self.install != install {
+            return Some(format!(
+                "遊戲路徑已從「{}」改成「{}」",
+                self.install.display(),
+                install.display()
+            ));
+        }
+        let changed = |file: &str, then: Option<&str>, now: Option<&str>| {
+            let show = |v: Option<&str>| v.map_or_else(|| "沒有這個檔".to_string(), str::to_string);
+            format!("{file} 已從 {} 變成 {}（可能已用官方啟動器更新過）", show(then), show(now))
+        };
+        match required_game_version(region, install) {
+            Ok(ver) if ver == self.versions.game => {}
+            Ok(ver) => return Some(changed("ffxivgame.ver", Some(&self.versions.game), Some(&ver))),
+            Err(AppError::VersionFileMissing { .. }) => {
+                return Some("讀不到 ffxivgame.ver（檔案不存在或是空的）".into());
+            }
+            Err(e) => return Some(format!("讀不到 ffxivgame.ver（{e}）")),
+        }
+        (1..=u8::MAX).zip(&self.versions.expansions).find_map(|(n, then)| {
+            let file = format!("ex{n}.ver");
+            match game::expansion_version(install, n) {
+                Ok(now) if &now == then => None,
+                Ok(now) => Some(changed(&file, then.as_deref(), now.as_deref())),
+                Err(e) => Some(format!("讀不到 {file}（{e}）")),
+            }
+        })
     }
 
     pub fn summary(&self) -> PendingSummary {
@@ -201,9 +228,10 @@ fn store_patch_list(
     }
 }
 
-/// 啟動流程用：無需更新時清掉該區服的 pending 並回傳登入結果；有清單時解析並存成 pending，回
+/// 啟動流程用：無需更新時清掉該區服的 pending 與留著的 patch 檔並回傳登入結果；有清單時解析並存成 pending，回
 /// [`AppError::UpdateRequired`]（解析失敗回該錯誤），不繼續啟動。
 pub fn require_up_to_date<T>(
+    paths: &AppPaths,
     pending: &PendingUpdates,
     region: Region,
     install: &Path,
@@ -212,6 +240,7 @@ pub fn require_up_to_date<T>(
     match check {
         VersionCheck::UpToDate(value) => {
             pending.set(region, None);
+            remove_unlisted(&paths.patches_dir().join(region_dir(region)), &[]);
             Ok(value)
         }
         VersionCheck::PatchList(raw) => {
@@ -248,6 +277,7 @@ pub async fn check_game_update(
             match tw::login::check_version(&install).await? {
                 VersionCheck::UpToDate(()) => {
                     pending.set(region, None);
+                    remove_unlisted(&paths.patches_dir().join(region_dir(region)), &[]);
                     Ok(GameUpdateStatus::UpToDate)
                 }
                 VersionCheck::PatchList(raw) => Ok(GameUpdateStatus::UpdateAvailable(
@@ -338,12 +368,14 @@ pub async fn update_game(
     cancel: &CancelToken,
 ) -> AppResult<()> {
     let client = patch_client(PatchTransport::of(region))?;
-    update_with(&client, paths, pending, region, progress, cancel).await
+    update_with(&client, &volume_space, paths, pending, region, progress, cancel).await
 }
 
-/// [`update_game`] 本體；`client` 是依區服傳輸要求建立的下載 client（測試注入接受本機 http stub 的 client）。
+/// [`update_game`] 本體；`client` 是依區服傳輸要求建立的下載 client（測試注入接受本機 http stub 的 client），
+/// `space` 查磁碟剩餘空間（測試注入固定值；真實磁碟空間無法在測試裡控制）。
 async fn update_with(
     client: &reqwest::Client,
+    space: &SpaceFn,
     paths: &AppPaths,
     pending: &PendingUpdates,
     region: Region,
@@ -352,13 +384,15 @@ async fn update_with(
 ) -> AppResult<()> {
     let install = configured_install(paths, region)?;
     dirty::ensure_clean(paths, region, &install)?;
-    let missing = || AppError::NotFound {
+    let update = pending.get(region).ok_or_else(|| AppError::NotFound {
         what: format!("{region} 待套用的遊戲更新（請先檢查更新）"),
-    };
-    let update = pending.get(region).ok_or_else(missing)?;
-    if !update.still_applies(region, &install) {
+    })?;
+    let stale = |reason| {
         pending.set(region, None);
-        return Err(missing());
+        AppError::PatchListStale { region, reason }
+    };
+    if let Some(reason) = update.stale_reason(region, &install) {
+        return Err(stale(reason));
     }
     if running::install_in_use(&install)? {
         return Err(AppError::GameRunning);
@@ -367,30 +401,38 @@ async fn update_with(
         access::may_modify(&AccessToken::current()?, &install)
     })?;
 
-    let patches = download_all(client, paths, region, &install, &update.patches, progress, cancel).await?;
+    if route == ApplyRoute::Elevated && !is_registered(game::detect_install(region).as_deref(), &install) {
+        // helper 只寫登錄檔記錄的安裝；先說，不讓使用者下載完才被拒絕。
+        return Err(AppError::GamePathUnregistered);
+    }
+
+    let patches = download_all(client, space, paths, region, &install, &update.patches, progress, cancel).await?;
     let downloaded: Vec<PathBuf> = patches.iter().map(|p| p.path.clone()).collect();
-    if !configured_install(paths, region).is_ok_and(|current| update.still_applies(region, &current)) {
-        remove_files(&downloaded);
-        pending.set(region, None);
-        return Err(missing());
+    // 下載期間可能改了設定或用官方啟動器更新：標 dirty、寫遊戲目錄前再比一次。
+    let recheck = match configured_install(paths, region) {
+        Ok(current) => update.stale_reason(region, &current),
+        Err(e) => Some(format!("讀不到遊戲路徑設定（{e}）")),
+    };
+    if let Some(reason) = recheck {
+        return Err(stale(reason));
     }
-    let pre_apply = cancel.check().and_then(|()| {
-        let required = total_length(&update.patches);
-        let available = free_space(&install)?;
-        if available < required {
-            return Err(AppError::InsufficientDiskSpace {
-                path: install.display().to_string(),
-                required,
-                available,
-            });
-        }
-        dirty::mark(paths, &install)
-    });
-    if let Err(e) = pre_apply {
-        remove_files(&downloaded);
-        return Err(e);
+    cancel.check()?;
+    let required = total_length(&update.patches);
+    let available = space(&install)?.available;
+    if available < required {
+        return Err(AppError::InsufficientDiskSpace {
+            path: install.display().to_string(),
+            required,
+            available,
+        });
     }
-    // 以下可能寫入遊戲目錄：清單可能只套用了一部分，一律作廢。
+    // 下載可能要很久，這期間遊戲可能開了：在標 dirty 與跳 UAC 之前先說。套用端寫入前還會再查一次。
+    if running::install_in_use(&install)? {
+        return Err(AppError::GameRunning);
+    }
+    let _applying = Applying::begin();
+    dirty::mark(paths, &install)?;
+    // 以下可能寫入遊戲目錄：清單可能只套用了一部分，先作廢。
     pending.set(region, None);
     let applied = match route {
         ApplyRoute::InProcess => apply_in_process(region, &install, patches, progress, cancel).await,
@@ -402,8 +444,11 @@ async fn update_with(
             dirty::clear(paths, &install)
         }
         Applied::Clean(error) => {
-            remove_files(&downloaded);
             dirty::clear(paths, &install)?;
+            // 一個 patch 都沒套用：清單與下載好的檔仍然有效，留著讓使用者直接再試（國際服不必重新登入）。
+            if update.stale_reason(region, &install).is_none() {
+                pending.set(region, Some(update));
+            }
             Err(error)
         }
         Applied::Broken { error, helper_unknown } => {
@@ -413,6 +458,35 @@ async fn update_with(
             Err(error)
         }
     }
+}
+
+/// 正在套用遊戲更新（從標 dirty 前到結果收拾完）：這段期間關掉本程式會留下半更新的遊戲檔。
+static APPLYING: AtomicBool = AtomicBool::new(false);
+
+/// 主視窗關閉前查詢：套用中不讓它關。
+pub fn is_applying() -> bool {
+    APPLYING.load(Ordering::SeqCst)
+}
+
+struct Applying;
+
+impl Applying {
+    fn begin() -> Self {
+        APPLYING.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Applying {
+    fn drop(&mut self) {
+        APPLYING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// `install` 是不是登錄檔記錄的安裝（helper 寫入前用同一條規則核對，見 `patch::helper`）。
+fn is_registered(registered: Option<&Path>, install: &Path) -> bool {
+    let same = |path: &Path| running::normalize_path(path).ok();
+    registered.and_then(same).is_some_and(|found| Some(found) == same(install))
 }
 
 /// 套用方式。
@@ -679,10 +753,12 @@ fn total_length(entries: &[PatchEntry]) -> u64 {
         .fold(0u64, |sum, entry| sum.saturating_add(entry.length))
 }
 
-/// 依清單順序下載並核對所有 patch 到 `patches\<region>\<repo>\<file>`。任何失敗（含取消）刪掉本次
-/// 已下載的檔再回錯誤；此階段不碰遊戲目錄與 dirty 標記。
+/// 依清單順序下載並核對所有 patch 到 `patches\<region>\<repo>\<file>`。之前留下、長度與區塊 SHA1 都相符的檔直接
+/// 沿用。失敗（含取消）只刪沒核對過的那個檔，已核對過的留給下一次；此階段不碰遊戲目錄與 dirty 標記。
+#[allow(clippy::too_many_arguments)] // quality-allow: update_with 的注入點（client、space）與進度、取消逐一傳入
 async fn download_all(
     client: &reqwest::Client,
+    space: &SpaceFn,
     paths: &AppPaths,
     region: Region,
     install: &Path,
@@ -695,13 +771,22 @@ async fn download_all(
     let destinations: Vec<_> = entries.iter()
         .map(|entry| dir.join(repo_dir(entry.repo)).join(&entry.file_name))
         .collect();
-    remove_files(&destinations);
-    let required = total_length(entries);
+    remove_unlisted(&dir, &destinations);
+    // 已經在磁碟上的不必再佔一份空間；內容不符時是原地刪掉重抓，用量不變。
+    let mut missing = 0u64;
+    for (entry, dest) in entries.iter().zip(&destinations) {
+        if fs::metadata(dest).is_ok_and(|m| m.len() == entry.length) {
+            continue;
+        }
+        remove_file(dest);
+        missing = missing.saturating_add(entry.length);
+    }
+    let (dir_space, install_space) = (space(&dir)?, space(install)?);
     let volumes = [
-        (dir.as_path(), free_space(&dir)?),
-        (install, free_space(install)?),
+        (dir.as_path(), &dir_space, missing),
+        (install, &install_space, total_length(entries)),
     ];
-    if let Some((path, available)) = insufficient_space(required, &volumes) {
+    if let Some((path, required, available)) = insufficient_space(&volumes) {
         return Err(AppError::InsufficientDiskSpace {
             path: path.display().to_string(),
             required,
@@ -712,11 +797,9 @@ async fn download_all(
     let count = entries.len();
     let mut done: Vec<JobPatch> = Vec::with_capacity(count);
     for (index, (entry, dest)) in entries.iter().zip(destinations).enumerate() {
-        if let Err(e) = fetch_and_verify(client, entry, &dest, index, count, progress, cancel).await {
-            let mut written: Vec<PathBuf> = done.into_iter().map(|p| p.path).collect();
-            written.push(dest);
-            remove_files(&written);
-            return Err(e);
+        cancel.check()?;
+        if !reusable(entry, &dest, index, count, progress).await {
+            fetch_and_verify(client, entry, &dest, index, count, progress, cancel).await?;
         }
         done.push(JobPatch {
             path: dest,
@@ -728,6 +811,48 @@ async fn download_all(
         });
     }
     Ok(done)
+}
+
+/// 之前留下的檔是否可以沿用。沒有檔案＝false；有但核對不過就刪掉、回 false（重新下載）。
+async fn reusable(
+    entry: &PatchEntry,
+    dest: &Path,
+    patch_index: usize,
+    patch_count: usize,
+    progress: &GameUpdateProgressFn,
+) -> bool {
+    if !dest.is_file() {
+        return false;
+    }
+    progress(GameUpdateProgress::Verify {
+        patch_index,
+        patch_count,
+    });
+    verify_or_remove(entry, dest).await.is_ok()
+}
+
+/// 核對 `dest` 的長度與區塊 SHA1；不符就刪掉。
+async fn verify_or_remove(entry: &PatchEntry, dest: &Path) -> AppResult<()> {
+    let (path, length, block_size, hashes) = (
+        dest.to_path_buf(),
+        entry.length,
+        entry.hash_block_size,
+        entry.hashes.clone(),
+    );
+    let verified = tokio::task::spawn_blocking(move || {
+        let file = File::open(&path).map_err(|e| AppError::io("開啟 patch 檔", e))?;
+        list::verify_blocks(file, length, block_size, &hashes)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(AppError::Install {
+            context: "核對 patch 檔".into(),
+        })
+    });
+    if verified.is_err() {
+        remove_file(dest);
+    }
+    verified
 }
 
 async fn fetch_and_verify(
@@ -773,26 +898,15 @@ async fn fetch_and_verify(
             forward(done);
         }
     }
-    downloaded?;
-    cancel.check()?;
+    if let Err(e) = downloaded {
+        remove_file(dest);
+        return Err(e);
+    }
     progress(GameUpdateProgress::Verify {
         patch_index,
         patch_count,
     });
-    let (path, length, block_size, hashes) = (
-        dest.to_path_buf(),
-        entry.length,
-        entry.hash_block_size,
-        entry.hashes.clone(),
-    );
-    tokio::task::spawn_blocking(move || {
-        let file = File::open(&path).map_err(|e| AppError::io("開啟 patch 檔", e))?;
-        list::verify_blocks(file, length, block_size, &hashes)
-    })
-    .await
-    .map_err(|_| AppError::Install {
-        context: "核對 patch 檔".into(),
-    })?
+    verify_or_remove(entry, dest).await
 }
 
 /// 下載一個 patch 到 `dest`。清單長度交給 downloader，在每個整檔回應進入配置（`set_len`）或寫入前
@@ -802,7 +916,7 @@ async fn download_patch(
     url: &Url,
     dest: &Path,
     length: u64,
-    progress: &ProgressFn,
+    progress: &ProgressFn<'_>,
     cancel: &CancelToken,
 ) -> AppResult<()> {
     let written = dalamud::download_to_file_exact(
@@ -893,13 +1007,58 @@ fn redirect_rule(
     }
 }
 
-/// 下載碟與安裝碟各自至少要有本次 patch 總長的剩餘空間，任一不足即不開始。
-/// 回傳第一個不足的位置與其剩餘空間。
-fn insufficient_space<'a>(required: u64, volumes: &[(&'a Path, u64)]) -> Option<(&'a Path, u64)> {
-    volumes
-        .iter()
-        .copied()
-        .find(|&(_, available)| available < required)
+/// 一個位置所在的磁碟（卷冊掛載點，小寫）與呼叫者可用的剩餘空間。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VolumeSpace {
+    volume: String,
+    available: u64,
+}
+
+/// 查詢位置所在磁碟與剩餘空間；正式為 [`volume_space`]。
+type SpaceFn = dyn Fn(&Path) -> AppResult<VolumeSpace> + Send + Sync;
+
+/// 每個位置各有需要的空間（下載＝還沒下載的長度、套用＝本次 patch 總長）：同一顆磁碟上的需求加總後跟那顆磁碟的
+/// 剩餘空間比，任一顆不足即不開始。回傳第一個不足的位置、該磁碟合計需要的空間與其剩餘空間。
+fn insufficient_space<'a>(volumes: &[(&'a Path, &VolumeSpace, u64)]) -> Option<(&'a Path, u64, u64)> {
+    volumes.iter().find_map(|&(path, space, _)| {
+        let needed = volumes
+            .iter()
+            .filter(|(_, other, _)| other.volume == space.volume)
+            .fold(0u64, |sum, (_, _, required)| sum.saturating_add(*required));
+        (space.available < needed).then_some((path, needed, space.available))
+    })
+}
+
+/// `path` 所在磁碟與呼叫者可用的剩餘空間。`path` 須為既有目錄。
+fn volume_space(path: &Path) -> AppResult<VolumeSpace> {
+    Ok(VolumeSpace {
+        volume: volume_root(path)?,
+        available: free_space(path)?,
+    })
+}
+
+/// `path` 所在卷冊的掛載點（`GetVolumePathNameW`，例如 `c:\`；掛在資料夾的卷冊回該資料夾），轉小寫供比對。
+fn volume_root(path: &Path) -> AppResult<String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::Win32::Storage::FileSystem::GetVolumePathNameW;
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // 掛載點不會比輸入的路徑長（再加結尾的 `\` 與 0）。
+    let mut root = vec![0u16; wide.len() + 2];
+    // SAFETY: wide 是以 0 結尾、呼叫期間存活的 UTF-16 字串；root 是呼叫期間存活的可寫緩衝區，長度由 slice 傳入。
+    // quality-allow: Win32 FFI，GetVolumePathNameW 沒有安全包裝
+    unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut root) }.map_err(|e| AppError::Io {
+        context: format!("查詢 {} 所在的磁碟", path.display()),
+        message: e.message(),
+    })?;
+    let len = root.iter().position(|&c| c == 0).unwrap_or(root.len());
+    Ok(String::from_utf16_lossy(&root[..len]).to_lowercase())
 }
 
 /// 呼叫者可用的剩餘空間（`GetDiskFreeSpaceExW`，含配額限制）。`path` 須為既有目錄。
@@ -930,11 +1089,31 @@ fn free_space(path: &Path) -> AppResult<u64> {
 /// 刪除本次下載的 patch 檔，以及因此變空的 repo 子目錄（`patches\<區服>\<repo>`）。
 fn remove_files(files: &[PathBuf]) {
     for file in files {
-        // quality-allow: best-effort 清理，刪不掉不影響更新結果，下次下載會覆寫同名檔
-        let _ = fs::remove_file(file);
-        if let Some(dir) = file.parent() {
-            // quality-allow: remove_dir 只刪空目錄；還有其他 patch 時會失敗，正是要的結果
-            let _ = fs::remove_dir(dir);
+        remove_file(file);
+    }
+}
+
+fn remove_file(file: &Path) {
+    // quality-allow: best-effort 清理，刪不掉不影響更新結果，下次下載會覆寫同名檔
+    let _ = fs::remove_file(file);
+    if let Some(dir) = file.parent() {
+        // quality-allow: remove_dir 只刪空目錄；還有其他 patch 時會失敗，正是要的結果
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+/// 刪掉 `patches\<區服>` 的 repo 子目錄裡不在 `keep` 的檔（之前留下、已經用不到的 patch）；不碰 helper 的 job 目錄。
+/// 讀不到目錄就不清：只影響佔用的空間。
+fn remove_unlisted(dir: &Path, keep: &[PathBuf]) {
+    let repos = std::iter::once(Repo::Game).chain((1..=game::MAX_EXPANSION).map(Repo::Expansion));
+    for repo in repos {
+        let Ok(files) = fs::read_dir(dir.join(repo_dir(repo))) else {
+            continue;
+        };
+        for path in files.flatten().map(|file| file.path()) {
+            if !keep.contains(&path) {
+                remove_file(&path);
+            }
         }
     }
 }
@@ -959,7 +1138,7 @@ pub(crate) mod test_support {
 
     use super::{
         GameUpdateProgressFn, PatchTransport, PendingUpdate, PendingUpdates, SubmittedVersions,
-        build_patch_client, required_game_version, update_with,
+        build_patch_client, required_game_version, update_with, volume_space,
     };
     use crate::dalamud::CancelToken;
     use crate::error::AppResult;
@@ -983,7 +1162,7 @@ pub(crate) mod test_support {
         progress: &GameUpdateProgressFn,
         cancel: &CancelToken,
     ) -> AppResult<()> {
-        update_with(&http_client(), paths, pending, region, progress, cancel).await
+        update_with(&http_client(), &volume_space, paths, pending, region, progress, cancel).await
     }
 
     /// 台服實際回應（同 `patch::list` 測試素材）：game＋ex1 共 9 筆。
@@ -1305,9 +1484,12 @@ mod tests {
 
     #[test]
     fn patch_list_becomes_pending_and_update_required() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::new(dir.path().to_path_buf());
         let pending = PendingUpdates::default();
         let install = Path::new(r"C:\Games\FFXIV TC");
         let err = require_up_to_date(
+            &paths,
             &pending,
             Region::Tw,
             install,
@@ -1325,7 +1507,7 @@ mod tests {
         assert!(pending.get(Region::Global).is_none(), "另一區服不受影響");
 
         // 之後的版本檢查無需更新：pending 清掉。
-        let value = require_up_to_date(&pending, Region::Tw, install, VersionCheck::UpToDate(7))
+        let value = require_up_to_date(&paths, &pending, Region::Tw, install, VersionCheck::UpToDate(7))
             .expect("up to date");
         assert_eq!(value, 7);
         assert!(pending.get(Region::Tw).is_none());
@@ -1333,6 +1515,8 @@ mod tests {
 
     #[test]
     fn rejected_list_clears_pending_and_is_returned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::new(dir.path().to_path_buf());
         let pending = PendingUpdates::default();
         let install = Path::new(r"C:\Games\FFXIV TC");
         store_patch_list(&pending, Region::Tw, install, tw_list()).expect("store");
@@ -1340,7 +1524,7 @@ mod tests {
         let mut broken = tw_list();
         broken.content_type = "text/plain".into();
         assert!(matches!(
-            require_up_to_date(&pending, Region::Tw, install, VersionCheck::<()>::PatchList(broken)),
+            require_up_to_date(&paths, &pending, Region::Tw, install, VersionCheck::<()>::PatchList(broken)),
             Err(AppError::PatchListRejected { region: Region::Tw, .. })
         ));
         assert!(pending.get(Region::Tw).is_none());
@@ -1429,20 +1613,58 @@ mod tests {
         ));
     }
 
+    fn on(volume: &str, available: u64) -> VolumeSpace {
+        VolumeSpace {
+            volume: volume.into(),
+            available,
+        }
+    }
+
+    /// 不同磁碟：各自至少要有總長，剛好夠放行、差 1 byte 擋下。
     #[test]
     fn space_check_requires_total_on_every_volume() {
         let download = Path::new(r"C:\Users\x\AppData\Roaming\xiv-launch-manager\patches\tw");
         let install = Path::new(r"D:\Games\FFXIV");
-        assert_eq!(insufficient_space(100, &[(download, 100), (install, 500)]), None);
+        let check = |dl: u64, inst: u64| {
+            insufficient_space(&[(download, &on(r"c:\", dl), 100), (install, &on(r"d:\", inst), 100)])
+        };
+        assert_eq!(check(100, 100), None);
+        assert_eq!(check(99, 500), Some((download, 100, 99)));
+        assert_eq!(check(500, 99), Some((install, 100, 99)));
+        assert_eq!(check(500, 0), Some((install, 100, 0)));
         assert_eq!(
-            insufficient_space(100, &[(download, 99), (install, 500)]),
-            Some((download, 99))
+            insufficient_space(&[(download, &on(r"c:\", 0), 0), (install, &on(r"d:\", 0), 0)]),
+            None
         );
-        assert_eq!(
-            insufficient_space(100, &[(download, 500), (install, 0)]),
-            Some((install, 0))
-        );
-        assert_eq!(insufficient_space(0, &[(download, 0), (install, 0)]), None);
+    }
+
+    /// 同一顆磁碟：下載與套用各要一份，合計才放行（剛好夠放行、差 1 byte 擋下，回報合計需求）；已下載的部分不算。
+    #[test]
+    fn space_check_sums_download_and_install_on_the_same_volume() {
+        let download = Path::new(r"C:\Users\x\AppData\Roaming\xiv-launch-manager\patches\tw");
+        let install = Path::new(r"C:\Games\FFXIV");
+        let check = |available: u64| {
+            let same = on(r"c:\", available);
+            insufficient_space(&[(download, &same, 100), (install, &same, 100)])
+        };
+        let same = on(r"c:\", 130);
+        assert_eq!(insufficient_space(&[(download, &same, 30), (install, &same, 100)]), None);
+        assert_eq!(check(200), None);
+        assert_eq!(check(199), Some((download, 200, 199)));
+        assert_eq!(check(150), Some((download, 200, 150)));
+    }
+
+    /// 實際磁碟：同一個暫存目錄底下的兩個資料夾在同一個卷冊。
+    #[test]
+    fn volume_space_identifies_the_same_volume() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        fs::create_dir_all(&a).expect("mkdir a");
+        fs::create_dir_all(&b).expect("mkdir b");
+        let (a, b) = (volume_space(&a).expect("a"), volume_space(&b).expect("b"));
+        assert_eq!(a.volume, b.volume);
+        assert!(a.volume.ends_with('\\'), "{}", a.volume);
+        assert!(volume_space(&dir.path().join("missing")).is_err());
     }
 
     // ── 下載（本機 stub server）─────────────────────────────────────────────
@@ -1598,9 +1820,13 @@ mod tests {
         update_over_http(&fx.paths, pending, Region::Tw, progress, &cancel.token()).await
     }
 
-    /// 套用前就結束的失敗：下載的 patch 刪除、不留 dirty 標記、遊戲目錄不變、不提示修復。
+    /// 套用前就結束的失敗：沒有留下沒核對過的檔、不留 dirty 標記、遊戲目錄不變、不提示修復。
     fn assert_clean_abort(fx: &TwInstall, before: &Snapshot, err: &AppError) {
         assert!(fx.downloaded_files().is_empty(), "{:?}", fx.downloaded_files());
+        assert_game_untouched(fx, before, err);
+    }
+
+    fn assert_game_untouched(fx: &TwInstall, before: &Snapshot, err: &AppError) {
         assert!(!dirty::is_dirty(&fx.paths, &fx.install).expect("dirty"));
         assert_eq!(&fx.snapshot(), before);
         assert!(!err.to_string().contains("修復"), "{err}");
@@ -1615,13 +1841,17 @@ mod tests {
         pending
     }
 
-    async fn assert_stale_list_rejected(fx: &TwInstall, pending: &PendingUpdates, stub: &Stub) {
+    /// 舊清單被拒：錯誤說明原因（`reason` 含 `expect` 的每一段）與怎麼辦，遊戲檔未動、沒有 dirty、清單清掉、沒有下載。
+    async fn assert_stale_list_rejected(fx: &TwInstall, pending: &PendingUpdates, stub: &Stub, expect: &[&str]) {
         let before = fx.snapshot();
         let result = run_update(fx, pending, &|_| {}).await;
         assert!(
-            matches!(&result, Err(AppError::NotFound { what }) if what.contains("請先檢查更新")),
-            "舊清單應被拒絕，實際：{result:?}"
+            matches!(&result, Err(AppError::PatchListStale { region: Region::Tw, reason })
+                if expect.iter().all(|part| reason.contains(part))),
+            "舊清單應被拒絕並說明 {expect:?}，實際：{result:?}"
         );
+        let text = result.as_ref().unwrap_err().to_string();
+        assert!(text.contains("重新檢查更新"), "{text}");
         assert_clean_abort(fx, &before, &result.unwrap_err());
         assert!(pending.get(Region::Tw).is_none());
         assert!(stub.requests().is_empty(), "下載前就拒絕");
@@ -1636,7 +1866,7 @@ mod tests {
         let raw = tw_list();
         fs::write(fx.path(GAME_VER), EX1_VERSION).expect("external update");
         let pending = store_ex1_patch(&fx, raw, &stub);
-        assert_stale_list_rejected(&fx, &pending, &stub).await;
+        assert_stale_list_rejected(&fx, &pending, &stub, &["ffxivgame.ver", OLD_VERSION, EX1_VERSION]).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1647,7 +1877,7 @@ mod tests {
         let stub = serve_files(vec![(EX1_URL_PATH, TW_EX1_PATCH.to_vec())]);
         let pending = store_ex1_patch(&fx, tw_list(), &stub);
         fs::write(fx.path(EX1_VER), EX1_VERSION).expect("external ex1 update");
-        assert_stale_list_rejected(&fx, &pending, &stub).await;
+        assert_stale_list_rejected(&fx, &pending, &stub, &["ex1.ver", OLD_VERSION, EX1_VERSION]).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1660,7 +1890,119 @@ mod tests {
         let ex2 = fx.path(r"game\sqpack\ex2");
         fs::create_dir(&ex2).expect("mkdir ex2");
         fs::write(ex2.join("ex2.ver"), EX1_VERSION).expect("install ex2");
-        assert_stale_list_rejected(&fx, &pending, &stub).await;
+        assert_stale_list_rejected(&fx, &pending, &stub, &["ex2.ver", EX1_VERSION]).await;
+    }
+
+    /// 讀不到版本檔（被改成資料夾、或清空）：無法確認清單仍適用，不套用。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unreadable_version_invalidates_stale_list() {
+        let _processes = GAME_PROCESSES.read().await;
+        for corrupt in ["dir", "empty"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let fx = TwInstall::create(dir.path());
+            let stub = serve_files(vec![(EX1_URL_PATH, TW_EX1_PATCH.to_vec())]);
+            let pending = store_ex1_patch(&fx, tw_list(), &stub);
+            if corrupt == "dir" {
+                fs::remove_file(fx.path(EX1_VER)).expect("rm ex1.ver");
+                fs::create_dir(fx.path(EX1_VER)).expect("ex1.ver as dir");
+                assert_stale_list_rejected(&fx, &pending, &stub, &["ex1.ver", "讀不到"]).await;
+            } else {
+                fs::write(fx.path(GAME_VER), "").expect("empty game ver");
+                assert_stale_list_rejected(&fx, &pending, &stub, &["ffxivgame.ver", "讀不到"]).await;
+            }
+        }
+    }
+
+    /// 拿到清單後遊戲路徑改成另一個安裝（版本完全相同）：不套用，兩個安裝都不動。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn install_path_change_invalidates_stale_list() {
+        let _processes = GAME_PROCESSES.read().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fx = TwInstall::create(dir.path());
+        let stub = serve_files(vec![(EX1_URL_PATH, TW_EX1_PATCH.to_vec())]);
+        let pending = store_ex1_patch(&fx, tw_list(), &stub);
+        let other = TwInstall::create(&dir.path().join("other"));
+        let mut config = store::load_config(&fx.paths).expect("config");
+        config.games.set(Region::Tw, Some(other.install.clone()));
+        store::save_config(&fx.paths, &config).expect("save");
+        let other_before = other.snapshot();
+        assert_stale_list_rejected(&fx, &pending, &stub, &["遊戲路徑"]).await;
+        assert_eq!(other.snapshot(), other_before);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn external_update_during_verification_invalidates_downloaded_list() {
+        let _processes = GAME_PROCESSES.read().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fx = TwInstall::create(dir.path());
+        let stub = serve_files(vec![(EX1_URL_PATH, TW_EX1_PATCH.to_vec())]);
+        let pending = fx.pending(vec![real_ex1_entry(&stub)]);
+        let version = fx.path(GAME_VER);
+        let result = run_update(&fx, &pending, &move |event| {
+            if matches!(event, GameUpdateProgress::Verify { .. }) {
+                fs::write(&version, EX1_VERSION).expect("external update");
+            }
+        }).await;
+        assert_eq!(stub.requests(), [EX1_URL_PATH]);
+        assert_eq!(fx.read(GAME_VER), EX1_VERSION);
+        assert!(matches!(result, Err(AppError::PatchListStale { .. })), "{result:?}");
+        assert!(pending.get(Region::Tw).is_none());
+        assert_eq!(fx.read(EX1_VER), OLD_VERSION);
+        assert!(!fx.path(EX1_DAT).exists());
+        assert!(!dirty::is_dirty(&fx.paths, &fx.install).expect("dirty"));
+
+        // 官方啟動器已更新到最新：下次檢查時把留著的檔清掉。
+        let checked = require_up_to_date(&fx.paths, &pending, Region::Tw, &fx.install, VersionCheck::UpToDate(()));
+        checked.expect("up to date");
+        assert!(fx.downloaded_files().is_empty(), "{:?}", fx.downloaded_files());
+    }
+
+    /// 下載完、標 dirty 之前重查安裝碟：變得不夠就不寫遊戲目錄、不留 dirty，清單與下載檔保留可重試；
+    /// 剛好夠就照常套用。下載前的預檢兩邊都給充足空間（不同磁碟）。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn space_is_rechecked_after_download_before_touching_the_game() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _processes = GAME_PROCESSES.read().await;
+        let required = TW_EX1_PATCH.len() as u64;
+        for (after_download, applies) in [(required - 1, false), (required, true)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let fx = TwInstall::create(dir.path());
+            let before = fx.snapshot();
+            let stub = serve_files(vec![(EX1_URL_PATH, TW_EX1_PATCH.to_vec())]);
+            let pending = fx.pending(vec![real_ex1_entry(&stub)]);
+            let install_queries = AtomicUsize::new(0);
+            let install = fx.install.clone();
+            let space = move |path: &Path| -> AppResult<VolumeSpace> {
+                if path == install {
+                    let first = install_queries.fetch_add(1, Ordering::SeqCst) == 0;
+                    Ok(on(r"g:\", if first { u64::MAX } else { after_download }))
+                } else {
+                    Ok(on(r"d:\", u64::MAX))
+                }
+            };
+            let cancel = DownloadCancel::default();
+            let result =
+                update_with(&http_client(), &space, &fx.paths, &pending, Region::Tw, &|_| {}, &cancel.token()).await;
+            assert_eq!(stub.requests(), [EX1_URL_PATH], "已下載");
+            if applies {
+                result.expect("剛好夠就套用");
+                assert!(fx.path(EX1_DAT).is_file());
+            } else {
+                let err = result.unwrap_err();
+                assert!(
+                    matches!(err, AppError::InsufficientDiskSpace { required: r, available: a, .. }
+                        if r == required && a == required - 1),
+                    "{err}"
+                );
+                assert_game_untouched(&fx, &before, &err);
+                assert!(pending.get(Region::Tw).is_some(), "清單保留，騰出空間後可直接重試");
+                run_update(&fx, &pending, &|_| {}).await.expect("騰出空間後再試");
+                assert_eq!(stub.requests(), [EX1_URL_PATH], "沿用下載好的檔，不重新下載");
+                assert!(fx.path(EX1_DAT).is_file());
+                assert!(fx.downloaded_files().is_empty(), "套用成功才刪除");
+            }
+        }
     }
 
     /// 收集 update_game 的進度事件（進度回呼的型別要求 `'static`，以 `Arc` 共用）。
@@ -1700,6 +2042,7 @@ mod tests {
 
         // 檢查：實際回應存成 pending，啟動擋在 UpdateRequired。
         let err = require_up_to_date(
+            &fx.paths,
             &pending,
             Region::Tw,
             &fx.install,
@@ -1771,9 +2114,9 @@ mod tests {
         assert!(pending.get(Region::Tw).is_some(), "沒開始套用，pending 保留可重試");
     }
 
-    /// 驗收「套用前取消：只清理 patch 檔，不留 dirty 標記、不提示修復」：下載並核對完、套用前取消。
+    /// 套用前取消：不留 dirty 標記、不提示修復；核對過的檔留著，再按一次更新不重新下載。留著的檔被改過就重抓。
     #[tokio::test(flavor = "multi_thread")]
-    async fn tw_cancel_before_apply_deletes_download_and_leaves_no_dirty() {
+    async fn tw_cancel_before_apply_keeps_verified_download_for_next_time() {
         let _processes = GAME_PROCESSES.read().await;
         let dir = tempfile::tempdir().expect("tempdir");
         let fx = TwInstall::create(dir.path());
@@ -1800,10 +2143,77 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(err, AppError::Cancelled), "{err}");
-        assert_clean_abort(&fx, &before, &err);
+        assert_game_untouched(&fx, &before, &err);
         assert_eq!(stub.requests(), [EX1_URL_PATH], "已下載完才取消");
         let seen = seen.events();
         assert!(!seen.iter().any(|p| stage(p) == 3), "沒有進入套用：{seen:?}");
+
+        let kept = fx.downloaded_files();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let kept = fx.paths.patches_dir().join(&kept[0]);
+        let unlisted = kept.with_file_name("D2026.01.01.0000.0000.patch");
+        fs::write(&unlisted, b"old").expect("unlisted");
+        let mut tampered = TW_EX1_PATCH.to_vec();
+        tampered[0] ^= 0xff;
+        fs::write(&kept, tampered).expect("tamper");
+        // 檔案已在磁碟上：下載端不再要空間。
+        let root = fx.paths.root().to_path_buf();
+        let space = move |path: &Path| -> AppResult<VolumeSpace> {
+            Ok(if path.starts_with(&root) { on(r"d:\", 0) } else { on(r"g:\", u64::MAX) })
+        };
+        let token = DownloadCancel::default();
+        update_with(&http_client(), &space, &fx.paths, &pending, Region::Tw, &|_| {}, &token.token())
+            .await
+            .expect("再按一次更新");
+        assert_eq!(stub.requests(), [EX1_URL_PATH, EX1_URL_PATH], "內容不符的重抓");
+        assert!(fx.path(EX1_DAT).is_file());
+        assert!(!unlisted.exists(), "清單外的舊檔清掉");
+        assert!(fx.downloaded_files().is_empty());
+    }
+
+    /// 有好幾個 patch、下載到後面那個失敗：前面核對過的留著，再試只下載失敗的那個。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tw_retry_downloads_only_the_patch_that_failed() {
+        let _processes = GAME_PROCESSES.read().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fx = TwInstall::create(dir.path());
+        let before = fx.snapshot();
+        let empty = empty_zipatch();
+        let broken = serve_files(vec![
+            (EX1_URL_PATH, TW_EX1_PATCH.to_vec()),
+            (GAME_0817_URL_PATH, vec![0; empty.len()]),
+        ]);
+        let entries = |stub: &Stub| {
+            vec![
+                real_ex1_entry(stub),
+                made_entry(stub, GAME_0817_URL_PATH, Repo::Game, "2026.08.17.0000.0001", &empty),
+            ]
+        };
+        let err = run_update(&fx, &fx.pending(entries(&broken)), &|_| {}).await.unwrap_err();
+        assert!(matches!(err, AppError::PatchVerifyFailed { .. }), "{err}");
+        assert_game_untouched(&fx, &before, &err);
+        assert_eq!(fx.downloaded_files().len(), 1, "只留核對過的");
+
+        let good = serve_files(vec![
+            (EX1_URL_PATH, TW_EX1_PATCH.to_vec()),
+            (GAME_0817_URL_PATH, empty.clone()),
+        ]);
+        run_update(&fx, &fx.pending(entries(&good)), &|_| {}).await.expect("再試");
+        assert_eq!(good.requests(), [GAME_0817_URL_PATH]);
+        assert_eq!(fx.read(EX1_VER), EX1_VERSION);
+        assert!(fx.downloaded_files().is_empty());
+    }
+
+    #[test]
+    fn only_the_registered_install_goes_through_the_helper() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (here, other) = (dir.path().join("FFXIV"), dir.path().join("other"));
+        fs::create_dir_all(&here).expect("mkdir");
+        fs::create_dir_all(&other).expect("mkdir");
+        assert!(is_registered(Some(&dir.path().join("ffxiv")), &here), "大小寫不同仍是同一個位置");
+        assert!(!is_registered(Some(&other), &here));
+        assert!(!is_registered(None, &here));
+        assert!(!is_registered(Some(&dir.path().join("gone")), &dir.path().join("gone")), "解析不了就不算");
     }
 
     /// 驗收「逐 patch 推進版本」（寫入前失敗）：ex1 實際 patch 成功、game 08.17 不是 ZiPatch（通過下載核對、
@@ -1833,8 +2243,7 @@ mod tests {
         assert_eq!(fx.read(EX1_VER), EX1_VERSION, "前面成功的 patch 版本保留");
         assert_eq!(fx.read(GAME_VER), OLD_VERSION, "失敗（08.17）與未開始（08.24）的不推進");
         assert!(!dirty::is_dirty(&fx.paths, &fx.install).expect("dirty"));
-        assert!(fx.downloaded_files().is_empty(), "{:?}", fx.downloaded_files());
-        assert!(pending.get(Region::Tw).is_none(), "已開始套用，pending 作廢");
+        assert!(pending.get(Region::Tw).is_none(), "版本已推進，pending 作廢");
     }
 
     /// 驗收「逐 patch 推進版本」與「已開始套用後失敗才提示官方修復並保留標記」：ex1 實際 patch 成功；game
@@ -1934,8 +2343,13 @@ mod tests {
         let seen = seen.events();
         assert!(!seen.iter().any(|p| stage(p) == 3), "沒有進入套用：{seen:?}");
         assert!(!dirty::is_dirty(&fx.paths, &fx.install).expect("dirty"));
-        assert!(fx.downloaded_files().is_empty(), "{:?}", fx.downloaded_files());
         assert!(!err.to_string().contains("修復"), "{err}");
+
+        // 關掉遊戲再按一次更新：清單與下載好的檔都還在。
+        game.lock().expect("lock").take();
+        run_update(&fx, &pending, &|_| {}).await.expect("關掉遊戲後再試");
+        assert_eq!(stub.requests(), [EX1_URL_PATH], "不重新下載");
+        assert_eq!(fx.read(EX1_VER), EX1_VERSION);
     }
 
     /// 驗收「畸形清單（空 body、非 9 欄、hash 個數不符、檔名含 `..`、跨 host URL）皆被拒，不寫 `.ver`」：
@@ -1977,7 +2391,7 @@ mod tests {
                 ..tw_list()
             };
 
-            let err = require_up_to_date(&pending, Region::Tw, &fx.install, VersionCheck::<()>::PatchList(raw))
+            let err = require_up_to_date(&fx.paths, &pending, Region::Tw, &fx.install, VersionCheck::<()>::PatchList(raw))
                 .unwrap_err();
             assert!(
                 matches!(err, AppError::PatchListRejected { region: Region::Tw, .. }),

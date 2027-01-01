@@ -194,13 +194,13 @@ pub async fn ensure_body(
     client: &reqwest::Client,
     paths: &AppPaths,
     tag: &str,
-    progress: &ProgressFn,
+    progress: &ProgressFn<'_>,
     cancel: &CancelToken,
 ) -> AppResult<PathBuf> {
     let target = paths.dalamud_dir(SOURCE, tag);
-    if install::committed_body_ok(&target).await? {
+    let Some(stage) = install::body_download_stage(&target).await? else {
         return Ok(target);
-    }
+    };
 
     // hash 表很小，先取得並驗格式，不對就不必下載本體。
     let hashes = cancel
@@ -217,7 +217,7 @@ pub async fn ensure_body(
         client,
         &format!("{DOWNLOAD_BASE}/{tag}/{BODY_ARCHIVE}"),
         &archive,
-        "下載 Dalamud",
+        &stage,
         progress,
         cancel,
     )

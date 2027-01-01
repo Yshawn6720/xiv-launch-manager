@@ -1807,6 +1807,15 @@ fieldset.login-fields {
   background: color-mix(in srgb, var(--error) 10%, transparent);
 }
 
+/* 輔助狀態讀不到時的常駐說明（各分頁上方）。 */
+.state-warnings {
+  margin-bottom: var(--space-4);
+}
+
+.state-warnings p {
+  margin: 0;
+}
+
 /* 「進階」與設定檔編輯的「進階」：摘要列左側箭頭（收起向右、展開向下）。 */
 .editor-advanced > summary {
   display: block;

@@ -26,7 +26,7 @@ pub async fn ensure_goatcorp(
     client: &reqwest::Client,
     paths: &AppPaths,
     version: &str,
-    progress: &ProgressFn,
+    progress: &ProgressFn<'_>,
     cancel: &CancelToken,
 ) -> AppResult<PathBuf> {
     let target = paths.runtime_dir(version);
@@ -94,7 +94,7 @@ pub async fn ensure_nuget(
     client: &reqwest::Client,
     paths: &AppPaths,
     version: &str,
-    progress: &ProgressFn,
+    progress: &ProgressFn<'_>,
     cancel: &CancelToken,
 ) -> AppResult<PathBuf> {
     let target = paths.runtime_dir(version);

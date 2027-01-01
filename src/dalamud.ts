@@ -531,22 +531,26 @@ function currentTabRegion(): Region {
  * 進行中的「下載／更新」：進度依 install:<region> 事件畫在該區服的子分頁。
  * run() 期間按鈕全鎖，同時至多一筆。進度狀態放這裡而非 DOM，因為 render() 會重建面板。
  */
-export let installing: { region: Region; progress: ProgressState | null } | null = null;
+export let installing: { region: Region; checking: boolean; progress: ProgressState | null } | null = null;
 /** renderDalamud() 時重建：下載中的進度元素。 */
 export let installProgress: ProgressView | null = null;
 /** 台服下拉選的版本；""＝最新版，null＝還沒選過（預設已下載的最新版，沒有就最新版）。重繪沿用。 */
 let twInstallChoice: string | null = null;
 
 function installRegion(region: Region, version: YanmucorpVersion | null): void {
-  installing = { region, progress: null };
-  // 先畫出「下載中…」、進度與「取消」，run() 再鎖住其餘按鈕。
+  const before = installedOf(region).map((v) => v.version);
+  installing = { region, checking: before.length > 0 && version?.kind !== "pinned", progress: null };
+  // 先畫出「檢查中…／下載中…」、進度與「取消」，run() 再鎖住其餘按鈕。
   renderDalamud();
   installProgress?.cancel.focus();
-  void run(`下載${regionLabel(region)} Dalamud`, async () => {
+  void run(`${installing.checking ? "檢查" : "下載"}${regionLabel(region)} Dalamud`, async () => {
     try {
       // 設定頁下載不是注入：繁中服不做版本推定，才能下載舊 tag 回滾（protocols §2.5「版本比對」）。
-      const dir = await api.installDalamud(region, version, region === "tw" ? "skip" : "enforce");
-      return `已下載${regionLabel(region)} ${dalamudVersionLabel(region, dir, await installedDalamudVersion(region, dir))}`;
+      const { version: dir, downloaded } = await api.installDalamud(region, version, region === "tw" ? "skip" : "enforce");
+      const label = `${regionLabel(region)} ${dalamudVersionLabel(region, dir, await installedDalamudVersion(region, dir))}`;
+      if (!downloaded) return `${label} 已是最新版，不需下載`;
+      // 本體沒換版、只補了資源檔，不要讓人以為又重裝一次。
+      return before.includes(dir) ? `${label} 已是最新版，只更新了附屬檔案` : `已下載${label}`;
     } finally {
       // 在 run() 重繪之前清掉，重建的面板就回到一般狀態。
       installing = null;
@@ -643,7 +647,7 @@ function versionBlock(region: Region): HTMLElement {
   const button = h(
     "button",
     { id: "dalamud-install", class: downloaded ? "secondary" : "primary", type: "button" },
-    job ? "下載中…" : !downloaded ? "下載" : latest ? "檢查更新" : "已下載",
+    job ? (job.checking ? "檢查中…" : "下載中…") : !downloaded ? "下載" : latest ? "檢查更新" : "已下載",
   );
   // 下載前要依遊戲版本檢查相容性，沒有遊戲路徑就無法下載。
   const noGame = config.games[region] === null;
@@ -664,7 +668,7 @@ function versionBlock(region: Region): HTMLElement {
   installProgress = null;
   if (job) {
     installProgress = progressView(`${regionLabel(region)} Dalamud 下載進度`, false);
-    paintProgress(installProgress, job.progress ?? { text: "準備下載…", done: 0, total: null, cancellable: false });
+    paintProgress(installProgress, job.progress ?? { text: "檢查 Dalamud 版本", done: 0, total: null, cancellable: false });
     block.append(installProgress.box);
   }
   return block;

@@ -55,7 +55,7 @@ pub struct IntegrityReport {
 pub async fn check_integrity(
     client: &reqwest::Client,
     install: &Path,
-    progress: &ProgressFn,
+    progress: &ProgressFn<'_>,
     cancel: &CancelToken,
 ) -> AppResult<IntegrityOutcome> {
     check_against(client, REFERENCE_BASE_URL, install, progress, cancel).await
@@ -65,7 +65,7 @@ async fn check_against(
     client: &reqwest::Client,
     base_url: &str,
     install: &Path,
-    progress: &ProgressFn,
+    progress: &ProgressFn<'_>,
     cancel: &CancelToken,
 ) -> AppResult<IntegrityOutcome> {
     cancel.check()?;

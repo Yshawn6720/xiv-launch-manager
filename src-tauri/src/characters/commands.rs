@@ -36,6 +36,8 @@ pub struct RegionCharacters {
 pub struct CharacterList {
     pub global: RegionCharacters,
     pub tw: RegionCharacters,
+    /// 使用標記讀不到時的說明；角色與備份照常列出，只是不標「最後由哪個帳號使用」。
+    pub warning: Option<String>,
 }
 
 /// 一個角色：區服＋16 位 hex id（protocols §7.3）。
@@ -72,9 +74,7 @@ pub async fn list_characters(state: State<'_, AppState>) -> AppResult<CharacterL
         let _guard = state.config_lock.lock().await;
         store::load_config(&state.paths)?
     };
-    let usage = characters::usage::load(&state.paths)
-        .inspect_err(|_| eprintln!("無法讀取 character_usage.json，略過角色使用標記"))
-        .unwrap_or_default();
+    let (usage, warning) = characters::usage::load_for_display(&state.paths);
     let of_region = |region: Region| -> AppResult<RegionCharacters> {
         let dir = crate::game::config_dir(region)?;
         let names = config.characters.get(region);
@@ -96,6 +96,7 @@ pub async fn list_characters(state: State<'_, AppState>) -> AppResult<CharacterL
     Ok(CharacterList {
         global: of_region(Region::Global)?,
         tw: of_region(Region::Tw)?,
+        warning,
     })
 }
 

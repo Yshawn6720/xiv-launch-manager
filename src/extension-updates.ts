@@ -4,6 +4,9 @@ import { showExtension } from "./extensions";
 import { currentTab } from "./main";
 
 const CHECK_INTERVAL_MS = 60 * 60 * 1000;
+/** 正在提醒 ACT 插件時的間隔：使用者開 ACT 更新後切回來，提醒要跟著消失。 */
+const ACT_RECHECK_INTERVAL_MS = 60 * 1000;
+let remindingAct = false;
 let actSettings: ActConfig | null = null;
 let request: { key: string; at: number } | null = null;
 
@@ -17,6 +20,7 @@ export const extensionUpdateGroup = h(
 
 function paintUpdates(updates: ExtensionUpdate[]): void {
   extensionUpdateGroup.hidden = updates.length === 0;
+  remindingAct = updates.some((u) => u.kind === "act");
   list.replaceChildren(...updates.map((update) => {
     const name = update.kind === "act"
       ? `${update.shared ? "兩服共用" : regionLabel(update.region)} ACT FFXIV 插件`
@@ -27,7 +31,7 @@ function paintUpdates(updates: ExtensionUpdate[]): void {
       "li",
       {},
       link,
-      ...(update.kind === "act" ? [h("span", { class: "field-hint" }, "開啟 ACT 時會自動更新")] : []),
+      h("span", { class: "field-hint" }, update.kind === "act" ? "開啟 ACT 時會自動更新" : "登入時會自動更新"),
     );
   }));
 }
@@ -46,7 +50,8 @@ export function refreshExtensionUpdates(): void {
   const key = JSON.stringify([
     actSettings?.global.path,
     actSettings?.tw.path,
-    config.profiles.some((p) => p.channel.source === "yanmucorp" && p.channel.version.kind === "latest"),
+    // 只提醒帳號有在用的那一服（後端 used_by_account）。
+    config.accounts.map((a) => config.profiles.find((p) => p.id === a.profileId)?.channel),
     config.installed.map(({ source, version }) => [source, version]),
   ]);
   if (request && request.key !== key) {
@@ -55,7 +60,7 @@ export function refreshExtensionUpdates(): void {
   }
   if (currentTab !== "login") return;
   const at = Date.now();
-  if (request && at - request.at < CHECK_INTERVAL_MS) return;
+  if (request && at - request.at < (remindingAct ? ACT_RECHECK_INTERVAL_MS : CHECK_INTERVAL_MS)) return;
   const pending = { key, at };
   request = pending;
   void api.getExtensionUpdates().then(

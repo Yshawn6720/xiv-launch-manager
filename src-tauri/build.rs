@@ -28,6 +28,7 @@ const COMMANDS: &[&str] = &[
     "list_installed_dalamud",
     "remove_installed_dalamud",
     "install_dalamud",
+    "prefetch_global_lease",
     "cancel_dalamud_download",
     "app_update_target",
     "install_app_update",

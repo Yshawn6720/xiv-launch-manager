@@ -74,17 +74,17 @@ pub async fn ensure_body(
     client: &reqwest::Client,
     paths: &AppPaths,
     info: &VersionInfo,
-    progress: &ProgressFn,
+    progress: &ProgressFn<'_>,
     cancel: &CancelToken,
 ) -> AppResult<PathBuf> {
     let target = paths.dalamud_dir(SOURCE, &info.assembly_version);
-    if install::committed_body_ok(&target).await? {
+    let Some(stage) = install::body_download_stage(&target).await? else {
         return Ok(target);
-    }
+    };
 
     let staging = Staging::create(paths, SOURCE)?;
     let archive = staging.path().join("dalamud.zip");
-    install::download_to_file(client, &info.download_url, &archive, "下載 Dalamud", progress, cancel)
+    install::download_to_file(client, &info.download_url, &archive, &stage, progress, cancel)
         .await?;
 
     install::report(progress, "解壓並核對 Dalamud", 0, None);

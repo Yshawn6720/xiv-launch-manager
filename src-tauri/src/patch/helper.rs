@@ -1259,8 +1259,22 @@ mod tests {
         let parent = Parent::new();
         let install = parent.dir.path().join("locked-install");
         std::fs::create_dir(&install).unwrap();
-        create_dir_with_sddl(&install.join("game"), "D:P");
-        assert_eq!(parent.write(&install, none), EXIT_FILE_DENIED);
+        let game = install.join("game");
+        create_dir_with_sddl(&game, "D:P");
+        let result = std::panic::catch_unwind(|| parent.write(&install, none));
+
+        // 空 DACL 讓 TempDir 無法列出 game。即使寫入執行緒 panic，也先恢復繼承並檢查清理結果。
+        let status = std::process::Command::new("icacls")
+            .arg(game.components().collect::<PathBuf>())
+            .args(["/reset", "/L", "/Q"])
+            .status()
+            .expect("執行 icacls");
+        assert!(status.success(), "還原 {} 的權限失敗：{status}", game.display());
+        std::fs::remove_dir(&game).expect("被拒絕寫入的 game 應為空且可刪除");
+        parent.dir.close().expect("清除測試安裝目錄");
+
+        let code = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        assert_eq!(code, EXIT_FILE_DENIED);
     }
 
     /// pre-blind-3 B6：持有 `game\` 只拒連結；不轉向的 reparse point（這裡用沒有 filter 處理的第三方 tag）照常持有。

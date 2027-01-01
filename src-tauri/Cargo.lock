@@ -5607,7 +5607,7 @@ dependencies = [
 
 [[package]]
 name = "xiv-launch-manager"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -5625,6 +5625,7 @@ dependencies = [
  "serde_json",
  "sevenz-rust2",
  "sha1",
+ "sha2 0.11.0",
  "tauri",
  "tauri-build",
  "tauri-plugin-single-instance",
